@@ -7,6 +7,29 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 
 ## [Unreleased]
 
+### Added
+
+- **`ms.AI` / `ms.AIStream`: the module -> model gateway (#220).** A module
+  makes a model call with no model credential of its own: the SDK POSTs
+  `{model, system, messages, max_tokens, template_key}` to dispatch at
+  `/v1/dispatch/apps/{appID}/ai/messages` with the module credential; the
+  platform authenticates the module, checks the app's AI budget (fail
+  closed), calls the model and meters the cost to the APP as this module's
+  usage. The answer streams back as SSE (`delta` frames, then `done` with the
+  usage); `AIStream` hands each piece to a callback, `AI` collects it. Model
+  ids `ms.AIModelHaiku|Sonnet|Opus|Fable` (`ms.AIModels()`); empty = the
+  platform default. Every error matches exactly one of
+  `ms.ErrAIInvalidRequest` (do not retry), `ms.ErrAILimitReached` (a budget
+  or fuse refused it before the model ran) or `ms.ErrAIUnavailable` (retry
+  later), with `*ms.AIError` carrying the platform's status and code. The
+  call has its own 4-minute client (the shared 15 s one would cut long
+  answers). The platform route ships in api-platform; until it is deployed
+  every call answers `ErrAIUnavailable` (404).
+- **`sdktest.NewAIServer`.** A fake of that route on the same wire, so a
+  module builds and tests against the real client before the platform route
+  exists: scripted answers, refusals (`&ms.AIError{Status: 429, Code: ...}`),
+  mid-answer failures, and the recorded calls.
+
 ### Changed
 
 - **Every module->dispatch ingress call now composes its `/v1/dispatch/...` twin.** `ms.Emit`, `ms.Notify`, `ms.Record`, audit delivery, cdn-token and member-assertion mints, the dependency read-exposed and `ms.CallDependency` ingress, and `RunTask`/task-job calls previously joined `MS_DISPATCH_URL` with a bare `/apps/...` or `/internal/apps/...` path, which resolves only behind the legacy `/dispatch` API-mapping key. The `/v1/dispatch` twin resolves on the bare `https://api.<domain>` host AND behind that key, so a module carrying either `MS_DISPATCH_URL` value reaches the ingress (api-v1 path normalization, part A.1). Additive on the platform side: api-platform already serves both addresses; no env change is needed.

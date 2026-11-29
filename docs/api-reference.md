@@ -184,6 +184,30 @@ ms.Meter("infra.compute.ms", ms.Price(0)) // reserved: absorb platform compute (
 ms.Record(r.Context(), "transcode.minutes", 12)
 ```
 
+## AI (module -> model gateway)
+
+| Function | Purpose |
+|---|---|
+| `ms.AI(ctx, ms.AIRequest{...})` | One model call for the current app; returns the whole answer (`Text`, `Model`, `Usage`). The module holds no model credential: dispatch authenticates the module, checks the app's AI budget (fails closed), calls the model and meters the cost to the APP as this module's usage (model list price x1.2). Declare no meter for it. |
+| `ms.AIStream(ctx, req, onDelta)` | The same call, handing each piece of the answer to `onDelta` as it arrives. |
+| `ms.AIModelHaiku` / `Sonnet` / `Opus` / `Fable`, `ms.AIModels()` | The roster ids. An empty `Model` takes the platform default (the cheapest). |
+| `ms.ErrAIInvalidRequest` / `ms.ErrAILimitReached` / `ms.ErrAIUnavailable` | Every ms.AI error matches exactly one: do not retry / a budget or fuse refused it before the model ran / retry later. `*ms.AIError` carries the platform's status and code. |
+| `sdktest.NewAIServer(t, answer)` | A fake of the platform route on the same wire, for module unit tests. |
+
+```go
+resp, err := ms.AI(r.Context(), ms.AIRequest{
+	Model:       ms.AIModelSonnet,
+	System:      "You write validation rules.",
+	Messages:    []ms.AIMessage{{Role: ms.AIRoleUser, Content: prompt}},
+	MaxTokens:   1024,
+	TemplateKey: templateKey, // the budget line; "" = app-wide
+})
+switch {
+case errors.Is(err, ms.ErrAILimitReached): // tell the operator the budget is spent
+case err != nil: // ...
+}
+```
+
 ## Agent surface (MCP)
 
 | Function | Purpose |
