@@ -258,6 +258,59 @@ func Delivery(ctx context.Context, prefix string, ttl time.Duration) (DeliveryTi
 	return core.Delivery(ctx, prefix, ttl)
 }
 
+// --- AI (module -> model gateway) ---
+
+// Model ids the platform serves to ms.AI. An empty AIRequest.Model takes the
+// platform default (today the cheapest, AIModelHaiku).
+const (
+	AIModelHaiku  = core.AIModelHaiku
+	AIModelSonnet = core.AIModelSonnet
+	AIModelOpus   = core.AIModelOpus
+	AIModelFable  = core.AIModelFable
+)
+
+// AI message roles.
+const (
+	AIRoleUser      = core.AIRoleUser
+	AIRoleAssistant = core.AIRoleAssistant
+)
+
+// AIRequest is one model call; AIMessage one turn of it.
+type (
+	AIRequest  = core.AIRequest
+	AIMessage  = core.AIMessage
+	AIResponse = core.AIResponse
+	AIUsage    = core.AIUsage
+	AIError    = core.AIError
+)
+
+// Every ms.AI error matches exactly one of these with errors.Is: the request
+// is wrong (do not retry), a spend limit refused it before the model ran (show
+// the operator), or the platform/model could not answer (retry later).
+var (
+	ErrAIInvalidRequest = core.ErrAIInvalidRequest
+	ErrAILimitReached   = core.ErrAILimitReached
+	ErrAIUnavailable    = core.ErrAIUnavailable
+)
+
+// AIModels lists the model ids ms.AI serves, cheapest first.
+func AIModels() []string { return core.AIModels() }
+
+// AI makes one model call for the current app and returns the whole answer.
+// The module holds no model credential: dispatch authenticates the module,
+// checks the app's AI budget (fails closed), calls the model and meters the
+// cost to the APP as this module's usage. Needs an app-scoped context.
+func AI(ctx context.Context, req AIRequest) (AIResponse, error) {
+	return core.AI(ctx, req)
+}
+
+// AIStream is AI with each piece of the answer handed to onDelta as it
+// arrives. An onDelta error stops the call and is returned as is; on any
+// failure the response holds the text that arrived before it.
+func AIStream(ctx context.Context, req AIRequest, onDelta func(text string) error) (AIResponse, error) {
+	return core.AIStream(ctx, req, onDelta)
+}
+
 // --- Member identity assertions ---
 
 // MemberAssertion is one short-lived, platform-signed statement that a named
