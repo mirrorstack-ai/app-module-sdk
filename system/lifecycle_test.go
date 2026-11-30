@@ -596,8 +596,11 @@ func TestUpgradeHandler_ProvisionRunsOnEmptyWindow(t *testing.T) {
 
 	calls := 0
 	provision := func(context.Context) error { calls++; return nil }
-	// from == to → Slice is empty → noopTxRunner must not be called.
-	h := UpgradeHandler(oneMigrationFS(), migration.ScopeApp, noopTxRunner(t), provision)
+	// from == to → the window is empty. The ledger still baselines 0001 (the
+	// platform vouches it is applied), which opens one transaction; the fake
+	// runner answers it without invoking fn.
+	var gotCtx context.Context
+	h := UpgradeHandler(oneMigrationFS(), migration.ScopeApp, capturingTxRunner(t, &gotCtx), provision)
 
 	rec := httptest.NewRecorder()
 	h.ServeHTTP(rec, httptest.NewRequest("POST", "/upgrade",

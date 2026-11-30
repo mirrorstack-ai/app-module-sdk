@@ -101,9 +101,11 @@ func (m *Module) mountSystemRoutes() {
 					// re-creating it there would be the only DDL a downgrade did.
 					provision := m.lifecycleProvisioner(scope)
 					r.Route("/"+string(scope), func(r chi.Router) {
-						r.With(smallBody).Post("/install", system.InstallHandler(m.config.SQL, scope, runTx, provision))
-						r.With(smallBody).Post("/upgrade", system.UpgradeHandler(m.config.SQL, scope, runTx, provision))
-						r.With(smallBody).Post("/downgrade", system.DowngradeHandler(m.config.SQL, scope, runTx))
+						// LoggerFrom carries module_id + request_id for the failed-hop Warn line.
+						logOpt := system.WithLogger(LoggerFrom)
+						r.With(smallBody).Post("/install", system.InstallHandler(m.config.SQL, scope, runTx, provision, logOpt))
+						r.With(smallBody).Post("/upgrade", system.UpgradeHandler(m.config.SQL, scope, runTx, provision, logOpt))
+						r.With(smallBody).Post("/downgrade", system.DowngradeHandler(m.config.SQL, scope, runTx, logOpt))
 						r.With(smallBody).Post("/uninstall", system.UninstallHandler()) // no scope — no-op for both
 
 						if scope == migration.ScopeApp && !runtime.IsLambda() {

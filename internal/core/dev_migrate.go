@@ -304,9 +304,10 @@ func pinnedRunTx(inner migration.TxRunner, schema string) migration.TxRunner {
 
 // moduleHasTables reports whether the schema contains at least one ordinary
 // app-migration table whose name starts with this module's id prefix
-// (m<id>_...). SDK-owned stores do not count: contributions and audit are
-// provisioned independently after migrations, so treating either as migration
-// evidence would mask a recorded migration whose application tables are gone.
+// (m<id>_...). SDK-owned stores do not count: contributions, audit and the
+// deployed-path migration ledger are provisioned independently of the
+// migrations, so treating any of them as migration evidence would mask a
+// recorded migration whose application tables are gone.
 func (m *Module) moduleHasTables(ctx context.Context, pool *pgxpool.Pool, schema string) (bool, error) {
 	var exists bool
 	err := pool.QueryRow(ctx, `
@@ -315,9 +316,9 @@ func (m *Module) moduleHasTables(ctx context.Context, pool *pgxpool.Pool, schema
 			WHERE table_schema = $1
 			  AND table_type = 'BASE TABLE'
 			  AND table_name LIKE $2
-			  AND table_name NOT IN ($3, $4)
+			  AND table_name NOT IN ($3, $4, $5)
 		)`, schema, m.config.ID+"\\_%",
-		m.config.ID+"_contributions", m.config.ID+"_audit_outbox").Scan(&exists)
+		m.config.ID+"_contributions", m.config.ID+"_audit_outbox", m.config.ID+"_migration_ledger").Scan(&exists)
 	return exists, err
 }
 

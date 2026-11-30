@@ -1,11 +1,12 @@
 // Package migration reads the module's sql/ directory and applies up/down
-// migrations as a stateless executor.
+// migrations, each inside its own transaction.
 //
-// The SDK does NOT maintain a tracking table and does NOT know which
-// migrations were previously applied. The platform's control plane owns that
-// state and passes explicit {from, to} ranges to the lifecycle handlers; this
-// package just reads the requested slice of SQL files and runs them inside a
-// per-migration transaction.
+// Apply and ApplyDown are stateless executors: they do not know which
+// migrations were previously applied. The platform's control plane owns the
+// installed watermark and passes explicit {from, to} ranges to the lifecycle
+// handlers. The deployed app-scope lifecycle additionally keeps a ledger table
+// inside the app schema (ApplyTracked, ApplyDownTracked — see ledger.go) so a
+// reinstall over tables that uninstall kept does not re-run what already ran.
 //
 // Migrations live under sql/app/ and, optionally, sql/module/. Module
 // developers embed both via:
