@@ -3,6 +3,8 @@ package testutil
 import (
 	"context"
 	"errors"
+	"maps"
+	"slices"
 	"strings"
 
 	"github.com/jackc/pgx/v5"
@@ -16,23 +18,37 @@ import (
 // preceding DROP does over an existing table.
 const NonRepeatable = "NONREPEATABLE"
 
+// UndefinedColumn marks a migration the fake always refuses with 42703, as an
+// index on a column a later migration renamed does: a failure that is not an
+// "already exists", which the SDK must not adopt.
+const UndefinedColumn = "UNDEFCOL"
+
 // FakeLedgerDB models just enough Postgres for the migration ledger (the table,
 // rollback on error, migrations counting their executions). The real-Postgres
 // proof is internal/core's integration test.
 type FakeLedgerDB struct {
-	Table bool            // the ledger table exists
-	Rows  map[string]bool // ledger version -> baseline flag
-	Ran   map[string]int  // migration SQL -> successful executions
-	Log   []string        // every migration/down SQL executed, in order
+	Table  bool            // the ledger table exists
+	Tables bool            // the module already owns tables here (kept by an uninstall)
+	Rows   map[string]bool // ledger version -> baseline flag
+	Ran    map[string]int  // migration SQL -> successful executions
+	Log    []string        // every migration/down SQL executed, in order
 }
 
 func NewFakeLedgerDB() *FakeLedgerDB {
 	return &FakeLedgerDB{Rows: map[string]bool{}, Ran: map[string]int{}}
 }
 
-// RunTx is a migration.TxRunner. It does not roll back: every failure the
-// ledger code can hit happens before it writes the row.
-func (f *FakeLedgerDB) RunTx(_ context.Context, fn func(q db.Querier) error) error { return fn(f) }
+// RunTx is a migration.TxRunner. A failed fn is rolled back whole (ledger table,
+// rows, execution counts, log), as a Postgres transaction would, so a test can
+// see that a migration and its ledger row stand or fall together.
+func (f *FakeLedgerDB) RunTx(_ context.Context, fn func(q db.Querier) error) error {
+	table, rows, ran, log := f.Table, maps.Clone(f.Rows), maps.Clone(f.Ran), slices.Clone(f.Log)
+	if err := fn(f); err != nil {
+		f.Table, f.Rows, f.Ran, f.Log = table, rows, ran, log
+		return err
+	}
+	return nil
+}
 
 func (f *FakeLedgerDB) Exec(_ context.Context, sql string, args ...any) (pgconn.CommandTag, error) {
 	switch {
@@ -49,6 +65,9 @@ func (f *FakeLedgerDB) Exec(_ context.Context, sql string, args ...any) (pgconn.
 	case strings.Contains(sql, "DELETE FROM __MODULE_ID___migration_ledger"):
 		delete(f.Rows, args[0].(string))
 	default:
+		if strings.Contains(sql, UndefinedColumn) {
+			return pgconn.CommandTag{}, &pgconn.PgError{Code: "42703", Message: "no column: SECRET-ROW-TEXT"}
+		}
 		if strings.Contains(sql, NonRepeatable) && f.Ran[sql] > 0 {
 			return pgconn.CommandTag{}, &pgconn.PgError{Code: "42710", Message: "constraint exists: SECRET-ROW-TEXT"}
 		}
@@ -63,6 +82,9 @@ func (f *FakeLedgerDB) Query(context.Context, string, ...any) (pgx.Rows, error) 
 }
 
 func (f *FakeLedgerDB) QueryRow(_ context.Context, _ string, args ...any) pgx.Row {
+	if len(args) == 0 { // the pre-ledger probe: an empty ledger beside the module's own tables
+		return fakeRow{recorded: len(f.Rows) == 0 && f.Tables, noTable: !f.Table}
+	}
 	_, ok := f.Rows[args[0].(string)]
 	return fakeRow{recorded: ok, noTable: !f.Table}
 }

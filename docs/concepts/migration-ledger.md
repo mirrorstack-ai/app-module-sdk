@@ -37,12 +37,35 @@ reinstall. No grant is added and no other app's ledger is read.
 
 ## Baseline rule
 
-Never guessed: a version is recorded because its SQL committed here, or because
-the platform's watermark vouches for it. Install carries no watermark, so tables
-with **no** ledger re-run everything exactly as before. The remaining exposure is
-an app uninstalled before its module ships on this SDK and reinstalled after,
-with no upgrade call between: it meets today's non-repeatable migrations once
-(module fixes: ms-app-modules#929). An `appliedThrough` sent by the platform
-would close it; not built.
+Never guessed: a version is recorded because its SQL committed here, because
+the platform's watermark vouches for it, or because Postgres itself said its
+object already exists (below).
+
+**An app uninstalled before its module ships on this SDK** has tables and no
+ledger. Two paths close it:
+
+1. `appliedThrough` on the install body (the platform keeps its per-(app, module)
+   watermark across uninstall and sends it): every migration at or below it is
+   recorded `baseline=true` and not run. The SDK half is built; the platform
+   sending it is the follow-up (api-platform).
+2. Without it, the SDK checks the app is in the pre-ledger state (the ledger
+   holds no row AND the module already owns tables here) and **adopts** a
+   migration that fails with Postgres's own "already exists" error (SQLSTATE
+   42710, 42P07, 42701, 42723, 42P06): the error is the evidence the object is
+   there, the failed transaction rolled back whole, and the version is recorded
+   `baseline=true` and the run continues. A fresh install (no tables), a ledger
+   that already has rows, and every other failure still stop the call.
+
+Not covered, on purpose: a migration that fails with *undefined* column/table
+(42703, 42P01), such as an index on a column a later migration renamed. That
+says nothing about the migration's own effect, so the SDK does not guess; the
+platform's `appliedThrough` (path 1) or a guarded migration covers it
+(ms-app-modules#929 for quiz-core 0001 today).
+
+Downgrade baselines from `from` the same way upgrade does, so a ledger born on a
+downgrade is not an empty one.
+
+The error text of a failed hop goes into the HTTP response body as before; only
+the log line is class-only.
 
 Editing an already-applied migration does nothing on an app that recorded it.

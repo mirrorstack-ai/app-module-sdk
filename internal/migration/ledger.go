@@ -2,9 +2,12 @@ package migration
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io/fs"
 	"strconv"
+
+	"github.com/jackc/pgx/v5/pgconn"
 
 	"github.com/mirrorstack-ai/app-module-sdk/db"
 )
@@ -31,6 +34,38 @@ CREATE TABLE IF NOT EXISTS ` + ledgerTable + ` (
     applied_at timestamptz NOT NULL DEFAULT now(),
     baseline   boolean NOT NULL DEFAULT false
 )`
+
+// preLedgerSQL answers "is this app in the pre-ledger state": the ledger holds no
+// row AND the module already owns tables here (other than the ledger itself).
+// That is exactly an app installed on an SDK without the ledger and uninstalled
+// (uninstall keeps the tables): its migrations ran, nothing recorded them.
+const preLedgerSQL = `SELECT NOT EXISTS (SELECT 1 FROM ` + ledgerTable + `)
+	AND EXISTS (SELECT 1 FROM information_schema.tables
+		WHERE table_schema = current_schema()
+		AND starts_with(table_name, '__MODULE_ID___')
+		AND table_name <> '` + ledgerTable + `')`
+
+// alreadyExists reports a Postgres "this object already exists" error: 42710
+// duplicate_object (a constraint, a type), 42P07 duplicate_table (a table or
+// index), 42701 duplicate_column, 42723 duplicate_function, 42P06
+// duplicate_schema. Postgres raising one while the SDK re-runs a migration over
+// the module's kept tables is its own evidence that the migration's object is
+// already there, so the migration was applied before the ledger existed.
+// Deliberately NOT here: 42703/42P01 (undefined column or table: a later
+// migration renamed or dropped it). That says nothing about this migration's own
+// effect, so the SDK does not guess; the platform's watermark (appliedThrough)
+// or a repeatable migration covers that case.
+func alreadyExists(err error) bool {
+	var pe *pgconn.PgError
+	if !errors.As(err, &pe) {
+		return false
+	}
+	switch pe.Code {
+	case "42710", "42P07", "42701", "42723", "42P06":
+		return true
+	}
+	return false
+}
 
 // StepError is a failed migration step; it lets a caller log the failing CLASS
 // (version, SQLSTATE via errors.As) without reading the module's own message.
@@ -65,15 +100,28 @@ func Through(migrations []Migration, version string) ([]Migration, error) {
 // ApplyTracked is Apply with the ledger: recorded versions are skipped, and the
 // result lists every version now in effect, skipped ones included (the platform
 // reads the highest as its watermark). baseline is what the PLATFORM says was
-// applied before this call (upgrade's "from"): recorded baseline=true, not run;
-// install passes none. Only for the app-scope runner with a schema in ctx.
+// applied before this call (upgrade's "from", install's appliedThrough):
+// recorded baseline=true, not run. Only for the app-scope runner with a schema
+// in ctx.
+//
+// With no baseline on a pre-ledger app (no ledger row, but the module's tables
+// are there: see preLedgerSQL) a migration that fails with an "already exists"
+// error is ADOPTED: recorded baseline=true and the run continues. That is the
+// reinstall after an uninstall on an SDK that predates the ledger, where the
+// platform sent no watermark. Any other failure still stops the call.
 func ApplyTracked(ctx context.Context, runTx TxRunner, fsys fs.FS, migrations, baseline []Migration) (applied []string, err error) {
 	if len(migrations) == 0 && len(baseline) == 0 {
 		return nil, nil
 	}
+	var adopt bool
 	if err := runTx(ctx, func(q db.Querier) error {
 		if _, err := q.Exec(ctx, ledgerCreateSQL); err != nil {
 			return err
+		}
+		if len(baseline) == 0 {
+			if err := q.QueryRow(ctx, preLedgerSQL).Scan(&adopt); err != nil {
+				return err
+			}
 		}
 		for _, m := range baseline {
 			if _, err := q.Exec(ctx, `INSERT INTO `+ledgerTable+` (version, name, baseline)
@@ -89,6 +137,14 @@ func ApplyTracked(ctx context.Context, runTx TxRunner, fsys fs.FS, migrations, b
 		content, err := fs.ReadFile(fsys, mig.UpFile)
 		if err == nil {
 			err = runTx(ctx, func(q db.Querier) error { return runIfUnrecorded(ctx, q, mig, string(content)) })
+		}
+		if err != nil && adopt && alreadyExists(err) {
+			// The failed transaction rolled back whole; record the version on its own.
+			err = runTx(ctx, func(q db.Querier) error {
+				_, err := q.Exec(ctx, `INSERT INTO `+ledgerTable+` (version, name, baseline)
+					VALUES ($1, $2, true) ON CONFLICT (version) DO NOTHING`, mig.Version, mig.Name)
+				return err
+			})
 		}
 		if err != nil {
 			return applied, &StepError{Op: "apply", Version: mig.Version, Err: err}
@@ -120,7 +176,11 @@ func runIfUnrecorded(ctx context.Context, q db.Querier, mig Migration, sql strin
 
 // ApplyDownTracked is ApplyDown with the ledger: each reverted version's row is
 // deleted in the same transaction as its down SQL, so it re-applies later.
-func ApplyDownTracked(ctx context.Context, runTx TxRunner, fsys fs.FS, migrations []Migration) (reverted []string, err error) {
+// baseline is what the platform says is applied before the call (downgrade's
+// "from"): a pre-ledger app gets those versions recorded, as upgrade does, so a
+// ledger born here is not an empty one that later re-runs the versions never
+// reverted. Reverted rows are then deleted from it.
+func ApplyDownTracked(ctx context.Context, runTx TxRunner, fsys fs.FS, migrations, baseline []Migration) (reverted []string, err error) {
 	if len(migrations) == 0 {
 		return nil, nil
 	}
@@ -129,7 +189,18 @@ func ApplyDownTracked(ctx context.Context, runTx TxRunner, fsys fs.FS, migration
 			return nil, fmt.Errorf("mirrorstack/migration: missing down file for version %s", mig.Version)
 		}
 	}
-	if err := runTx(ctx, func(q db.Querier) error { _, err := q.Exec(ctx, ledgerCreateSQL); return err }); err != nil {
+	if err := runTx(ctx, func(q db.Querier) error {
+		if _, err := q.Exec(ctx, ledgerCreateSQL); err != nil {
+			return err
+		}
+		for _, m := range baseline {
+			if _, err := q.Exec(ctx, `INSERT INTO `+ledgerTable+` (version, name, baseline)
+				VALUES ($1, $2, true) ON CONFLICT (version) DO NOTHING`, m.Version, m.Name); err != nil {
+				return err
+			}
+		}
+		return nil
+	}); err != nil {
 		return nil, fmt.Errorf("mirrorstack/migration: ledger: %w", err)
 	}
 	for _, mig := range migrations {

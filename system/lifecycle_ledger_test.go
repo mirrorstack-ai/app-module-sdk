@@ -115,3 +115,32 @@ func TestFailedHopLogsTheClassNotTheText(t *testing.T) {
 		t.Errorf("log line carries the module's text:\n%s", line)
 	}
 }
+
+// The platform's watermark on install (appliedThrough): everything at or below
+// it is recorded, not run — the pre-ledger reinstall, closed from the platform
+// side. Without it, the SDK adopts what Postgres says already exists.
+func TestInstallHandler_ReinstallOfAPreLedgerApp(t *testing.T) {
+	h := func(f *testutil.FakeLedgerDB) http.HandlerFunc {
+		return InstallHandler(ledgerFS(), migration.ScopeApp, f.RunTx, nil)
+	}
+
+	withMark := testutil.NewFakeLedgerDB()
+	withMark.Tables = true
+	withMark.Ran[nonRepSQL] = 1
+	rec := post(h(withMark), `{"appId":"a1","schema":"app_a1","appliedThrough":"0002"}`)
+	if rec.Code != 200 || len(withMark.Log) != 0 || !withMark.Rows["0001"] || !withMark.Rows["0002"] {
+		t.Errorf("with appliedThrough = %d %s, ran %v, rows %v; want 200, nothing run, both baselined", rec.Code, rec.Body.String(), withMark.Log, withMark.Rows)
+	}
+
+	noMark := testutil.NewFakeLedgerDB()
+	noMark.Tables = true
+	noMark.Ran[nonRepSQL] = 1
+	if rec := post(h(noMark), appBody); rec.Code != 200 || !noMark.Rows["0002"] {
+		t.Errorf("without appliedThrough = %d %s, rows %v; want 200 with 0002 adopted", rec.Code, rec.Body.String(), noMark.Rows)
+	}
+
+	bad := testutil.NewFakeLedgerDB()
+	if rec := post(h(bad), `{"appId":"a1","schema":"app_a1","appliedThrough":"v1"}`); rec.Code != 500 {
+		t.Errorf("a non-numeric appliedThrough = %d, want it refused", rec.Code)
+	}
+}

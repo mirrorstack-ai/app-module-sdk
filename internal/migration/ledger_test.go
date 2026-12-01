@@ -106,3 +106,86 @@ func TestApplyTracked_Baseline(t *testing.T) {
 		t.Errorf("unvouched install must run the migration: %v, %v", db.Log, err)
 	}
 }
+
+// The reinstall after an uninstall on an SDK that predates the ledger: tables
+// are there, no ledger, no watermark. A migration Postgres rejects as "already
+// exists" is adopted (recorded baseline, not run twice), the rest run.
+func TestApplyTracked_AdoptsAnAlreadyAppliedMigrationOnAPreLedgerApp(t *testing.T) {
+	ctx := context.Background()
+	fsys, ms, db := setup(t)
+	db.Tables = true
+	db.Ran[nonRepeatableSQL] = 1 // 0002's constraint is already there
+
+	got, err := ApplyTracked(ctx, db.RunTx, fsys, ms, nil)
+	if err != nil || !reflect.DeepEqual(got, []string{"0001", "0002", "0003"}) {
+		t.Fatalf("reinstall = %v, %v; want all three in effect", got, err)
+	}
+	if !db.Rows["0002"] || db.Rows["0001"] || db.Rows["0003"] {
+		t.Errorf("rows = %v; want 0002 recorded as baseline (adopted), 0001 and 0003 as run", db.Rows)
+	}
+	if db.Ran[nonRepeatableSQL] != 1 {
+		t.Errorf("the adopted migration ran again")
+	}
+	again, err := ApplyTracked(ctx, db.RunTx, fsys, ms, nil)
+	if err != nil || len(again) != 3 {
+		t.Errorf("second reinstall = %v, %v", again, err)
+	}
+}
+
+// Adoption is narrow: no kept tables (a fresh install: a duplicate is a real
+// module bug), a ledger that already holds rows, and any error that is not an
+// "already exists" all still fail the step.
+func TestApplyTracked_AdoptionStaysNarrow(t *testing.T) {
+	ctx := context.Background()
+	fsys, ms, db := setup(t)
+	db.Ran[nonRepeatableSQL] = 1 // no Tables: fresh install
+	if _, err := ApplyTracked(ctx, db.RunTx, fsys, ms, nil); err == nil || len(db.Rows) != 1 {
+		t.Errorf("fresh install adopted a duplicate: err = %v, rows = %v", err, db.Rows)
+	}
+
+	_, ms2, db2 := setup(t)
+	db2.Tables, db2.Table = true, true
+	db2.Rows["0001"] = false // the ledger is in use
+	db2.Ran[nonRepeatableSQL] = 1
+	if _, err := ApplyTracked(ctx, db2.RunTx, fsys, ms2, nil); err == nil {
+		t.Errorf("a ledger with rows must not adopt")
+	}
+
+	fs3 := fstest.MapFS{
+		"sql/app/0001_a.up.sql":   {Data: []byte("CREATE INDEX i ON t (renamed) -- " + testutil.UndefinedColumn)},
+		"sql/app/0001_a.down.sql": {Data: []byte("DROP INDEX i")},
+	}
+	ms3, _ := List(fs3, ScopeApp)
+	db3 := testutil.NewFakeLedgerDB()
+	db3.Tables = true
+	var pe *pgconn.PgError
+	if _, err := ApplyTracked(ctx, db3.RunTx, fs3, ms3, nil); !errors.As(err, &pe) || pe.Code != "42703" || len(db3.Rows) != 0 {
+		t.Errorf("an undefined-column failure must stay fatal and record nothing: %v, rows = %v", err, db3.Rows)
+	}
+}
+
+// A migration and its ledger row commit together: the fake rolls a failed
+// transaction back whole.
+func TestFakeRollsBackAFailedTransaction(t *testing.T) {
+	ctx := context.Background()
+	fsys, ms, db := setup(t)
+	db.Ran[nonRepeatableSQL] = 1
+	_, _ = ApplyTracked(ctx, db.RunTx, fsys, ms, nil)
+	if _, ok := db.Rows["0002"]; ok || len(db.Log) != 1 {
+		t.Errorf("rows = %v, log = %d; the failed step left a trace", db.Rows, len(db.Log))
+	}
+}
+
+// Downgrade on a pre-ledger app baselines from "from" first, so the ledger it
+// creates is not an empty one that later re-runs the versions never reverted.
+func TestApplyDownTracked_BaselinesAPreLedgerApp(t *testing.T) {
+	ctx := context.Background()
+	fsys, ms, db := setup(t)
+	base, _ := Through(ms, "0003")
+	if _, err := ApplyDownTracked(ctx, db.RunTx, fsys, ms[2:], base); err != nil {
+		t.Fatal(err)
+	}
+	if !db.Rows["0001"] || !db.Rows["0002"] || len(db.Rows) != 2 {
+		t.Errorf("rows = %v, want 0001+0002 baseline and 0003 forgotten", db.Rows)
+	}
+}

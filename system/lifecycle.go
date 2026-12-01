@@ -74,6 +74,14 @@ type InstallRequest struct {
 	AppID      string             `json:"appId,omitempty"`
 	Schema     string             `json:"schema,omitempty"`
 	Credential *InstallCredential `json:"credential,omitempty"`
+
+	// AppliedThrough is the platform's watermark for this (app, module): the
+	// highest migration it knows was applied before this call. On a REINSTALL the
+	// platform keeps it across uninstall (the tables stay) and sends it here, and
+	// the SDK records every migration at or below it in the ledger instead of
+	// running it. Optional: an install without it still works (see
+	// InstallHandler), and the field is ignored off the ledger path.
+	AppliedThrough string `json:"appliedThrough,omitempty"`
 }
 
 // InstallCredential is the per-install Postgres credential delivered in
@@ -119,10 +127,16 @@ type Provisioner func(ctx context.Context) error
 // stateless install re-ran every migration, failing on the first that is not
 // repeatable. Applied lists every version now in effect, skipped ones included.
 // Elsewhere (module scope, the dev tunnel's bare body) it stays stateless.
+//
+// A reinstall of an app uninstalled BEFORE its module shipped the ledger has the
+// tables and no ledger. Two ways close it, neither guessing: the platform's
+// appliedThrough in the body baselines every version at or below it; without
+// it, a migration that Postgres rejects as "already exists" over the module's
+// kept tables is adopted (see migration.ApplyTracked).
 func InstallHandler(sqlFS fs.FS, scope migration.Scope, runTx migration.TxRunner, provision Provisioner, opts ...LifecycleOption) http.HandlerFunc {
 	o := newLifecycleOptions(opts)
 	return func(w http.ResponseWriter, r *http.Request) {
-		ctx, ok := injectInstallContext(w, r)
+		ctx, req, ok := injectInstallContext(w, r)
 		if !ok {
 			return
 		}
@@ -130,11 +144,15 @@ func InstallHandler(sqlFS fs.FS, scope migration.Scope, runTx migration.TxRunner
 			return
 		}
 		migrations, err := migration.List(sqlFS, scope)
+		var baseline []migration.Migration
+		if err == nil && useLedger(ctx, scope) && req.AppliedThrough != "" {
+			baseline, err = migration.Through(migrations, req.AppliedThrough)
+		}
 		if err != nil {
 			o.fail(w, ctx, "install", scope, "list", http.StatusInternalServerError, err, nil)
 			return
 		}
-		applied, err := applyMigrations(ctx, scope, runTx, sqlFS, migrations, nil)
+		applied, err := applyMigrations(ctx, scope, runTx, sqlFS, migrations, baseline)
 		if err != nil {
 			o.fail(w, ctx, "install", scope, "migrate", http.StatusInternalServerError, err, &LifecycleResult{Applied: applied})
 			return
@@ -233,13 +251,13 @@ func runProvision(w http.ResponseWriter, ctx context.Context, provision Provisio
 //
 // Returns ok=false after writing the response (400 or 413) when the body
 // is present but malformed; callers must return without touching w again.
-func injectInstallContext(w http.ResponseWriter, r *http.Request) (context.Context, bool) {
+func injectInstallContext(w http.ResponseWriter, r *http.Request) (context.Context, InstallRequest, bool) {
 	ctx := r.Context()
 	var req InstallRequest
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		if !errors.Is(err, io.EOF) {
 			writeBodyDecodeError(w, err)
-			return ctx, false
+			return ctx, req, false
 		}
 		// An empty body is the dev path's legitimate shape, and it falls
 		// THROUGH to the shared folder rather than returning here: an absent
@@ -248,7 +266,8 @@ func injectInstallContext(w http.ResponseWriter, r *http.Request) (context.Conte
 		// early let the emptiest body of all skip the check below.
 		req = InstallRequest{}
 	}
-	return injectLifecycleContext(w, ctx, req)
+	ctx, ok := injectLifecycleContext(w, ctx, req)
+	return ctx, req, ok
 }
 
 // injectLifecycleContext folds an already-decoded install context (Schema +
@@ -419,11 +438,17 @@ func DowngradeHandler(sqlFS fs.FS, scope migration.Scope, runTx migration.TxRunn
 			return
 		}
 
-		revert := migration.ApplyDown
+		var reverted []string
 		if useLedger(ctx, scope) {
-			revert = migration.ApplyDownTracked
+			var baseline []migration.Migration
+			if baseline, err = migration.Through(migrations, req.From); err != nil {
+				o.fail(w, ctx, "downgrade", scope, "window", http.StatusBadRequest, err, nil)
+				return
+			}
+			reverted, err = migration.ApplyDownTracked(ctx, runTx, sqlFS, slice, baseline)
+		} else {
+			reverted, err = migration.ApplyDown(ctx, runTx, sqlFS, slice)
 		}
-		reverted, err := revert(ctx, runTx, sqlFS, slice)
 		if err != nil {
 			o.fail(w, ctx, "downgrade", scope, "revert", http.StatusInternalServerError, err, &LifecycleResult{Reverted: reverted})
 			return
