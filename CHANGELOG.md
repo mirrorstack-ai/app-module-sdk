@@ -7,6 +7,11 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 
 ## [Unreleased]
 
+### Fixed
+
+- **Reinstalling a module no longer depends on its migrations being repeatable (#276).** Uninstall keeps a module's per-app tables but the platform's watermark goes with the install row, so a reinstall re-ran every `sql/app` migration and failed (500, `step_error`) on the first one that is not repeatable (TB5 2026-11-30: user-core 0004, quiz-core). On the deployed app-scope path the SDK now keeps a `<module id>_migration_ledger` table in the app schema, written in the same transaction as each migration: install skips recorded versions, upgrade baselines it from the platform's `from`, downgrade deletes reverted rows. An app uninstalled BEFORE its module ships the ledger (tables, no ledger) reinstalls too: the install body accepts an optional `appliedThrough` watermark (baselines at or below it), and without it a migration Postgres rejects with schema evidence over the module's kept tables ("already exists", or an undefined column/table such as quiz-core 0001) is adopted, recorded `baseline=true`. Downgrade baselines from `from`. Module scope and the dev tunnel are unchanged; the wire change is one optional field. See `docs/concepts/migration-ledger.md`.
+- **A failed install/upgrade/downgrade hop is diagnosable from the module's own log**: one Warn line with hop, scope, step, status, migration version and SQLSTATE, never the error text. The three handlers gained a trailing `...LifecycleOption` (`system.WithLogger`); existing callers compile unchanged.
+
 ### Changed
 
 - **Every module->dispatch ingress call now composes its `/v1/dispatch/...` twin.** `ms.Emit`, `ms.Notify`, `ms.Record`, audit delivery, cdn-token and member-assertion mints, the dependency read-exposed and `ms.CallDependency` ingress, and `RunTask`/task-job calls previously joined `MS_DISPATCH_URL` with a bare `/apps/...` or `/internal/apps/...` path, which resolves only behind the legacy `/dispatch` API-mapping key. The `/v1/dispatch` twin resolves on the bare `https://api.<domain>` host AND behind that key, so a module carrying either `MS_DISPATCH_URL` value reaches the ingress (api-v1 path normalization, part A.1). Additive on the platform side: api-platform already serves both addresses; no env change is needed.

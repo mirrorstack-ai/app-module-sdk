@@ -7,11 +7,13 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"log/slog"
 	"net/http"
 	"strconv"
 	"strings"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 
 	"github.com/mirrorstack-ai/app-module-sdk/db"
 	"github.com/mirrorstack-ai/app-module-sdk/internal/httputil"
@@ -72,6 +74,14 @@ type InstallRequest struct {
 	AppID      string             `json:"appId,omitempty"`
 	Schema     string             `json:"schema,omitempty"`
 	Credential *InstallCredential `json:"credential,omitempty"`
+
+	// AppliedThrough is the platform's watermark for this (app, module): the
+	// highest migration it knows was applied before this call. On a REINSTALL the
+	// platform keeps it across uninstall (the tables stay) and sends it here, and
+	// the SDK records every migration at or below it in the ledger instead of
+	// running it. Optional: an install without it still works (see
+	// InstallHandler), and the field is ignored off the ledger path.
+	AppliedThrough string `json:"appliedThrough,omitempty"`
 }
 
 // InstallCredential is the per-install Postgres credential delivered in
@@ -110,36 +120,112 @@ type Provisioner func(ctx context.Context) error
 // InstallHandler returns an http.HandlerFunc that runs provision (when
 // non-nil), then applies all migrations from sqlFS in numeric ascending order.
 //
-// The SDK does NOT track which migrations were previously applied — it is a
-// stateless executor. The platform decides when install is appropriate (a
-// fresh app, or first deploy of a module) based on its own state store and
-// calls install at most once per (scope, target). Calling install twice
-// will re-run every migration and likely fail with "relation already exists"
-// — platform-side saga logic is responsible for preventing that.
-func InstallHandler(sqlFS fs.FS, scope migration.Scope, runTx migration.TxRunner, provision Provisioner) http.HandlerFunc {
+// On the deployed app-scope path (a schema in the body) the SDK keeps a per-app
+// migration ledger in the app schema and install skips versions already
+// recorded there. That is what makes a REINSTALL work: uninstall keeps the
+// tables but the platform's watermark goes with the install row, and the old
+// stateless install re-ran every migration, failing on the first that is not
+// repeatable. Applied lists every version now in effect, skipped ones included.
+// Elsewhere (module scope, the dev tunnel's bare body) it stays stateless.
+//
+// A reinstall of an app uninstalled BEFORE its module shipped the ledger has the
+// tables and no ledger. Two ways close it, neither guessing: the platform's
+// appliedThrough in the body baselines every version at or below it; without
+// it, a migration that Postgres rejects as "already exists" over the module's
+// kept tables is adopted (see migration.ApplyTracked).
+func InstallHandler(sqlFS fs.FS, scope migration.Scope, runTx migration.TxRunner, provision Provisioner, opts ...LifecycleOption) http.HandlerFunc {
+	o := newLifecycleOptions(opts)
 	return func(w http.ResponseWriter, r *http.Request) {
-		ctx, ok := injectInstallContext(w, r)
+		ctx, req, ok := injectInstallContext(w, r)
 		if !ok {
 			return
 		}
-		if !runProvision(w, ctx, provision) {
+		if !runProvision(w, ctx, provision, o, "install", scope) {
 			return
 		}
 		migrations, err := migration.List(sqlFS, scope)
+		var baseline []migration.Migration
+		if err == nil && useLedger(ctx, scope) && req.AppliedThrough != "" {
+			baseline, err = migration.Through(migrations, req.AppliedThrough)
+		}
 		if err != nil {
-			httputil.JSON(w, http.StatusInternalServerError, httputil.ErrorResponse{Error: err.Error()})
+			o.fail(w, ctx, "install", scope, "list", http.StatusInternalServerError, err, nil)
 			return
 		}
-		applied, err := migration.Apply(ctx, runTx, sqlFS, migrations)
+		applied, err := applyMigrations(ctx, scope, runTx, sqlFS, migrations, baseline)
 		if err != nil {
-			httputil.JSON(w, http.StatusInternalServerError, LifecycleError{
-				LifecycleResult: LifecycleResult{Applied: applied},
-				Error:           err.Error(),
-			})
+			o.fail(w, ctx, "install", scope, "migrate", http.StatusInternalServerError, err, &LifecycleResult{Applied: applied})
 			return
 		}
 		httputil.JSON(w, http.StatusOK, LifecycleResult{Applied: applied})
 	}
+}
+
+// useLedger reports whether this call runs against the per-app ledger: the
+// app-scope track with an app schema in the request. Module scope has no
+// per-app state (mod_<id> is shared, and its querier does not resolve the
+// module-id placeholder); a body with no schema is the dev tunnel, where the dev
+// runner tracks versions and a ledger would land in the default schema.
+func useLedger(ctx context.Context, scope migration.Scope) bool {
+	return scope == migration.ScopeApp && db.SchemaFrom(ctx) != ""
+}
+
+// applyMigrations runs migrations through the ledger when useLedger says so,
+// statelessly otherwise. baseline is what the platform vouches was applied
+// before this call (upgrade's "from" watermark); only the ledger uses it.
+func applyMigrations(ctx context.Context, scope migration.Scope, runTx migration.TxRunner, sqlFS fs.FS, migrations, baseline []migration.Migration) ([]string, error) {
+	if useLedger(ctx, scope) {
+		return migration.ApplyTracked(ctx, runTx, sqlFS, migrations, baseline)
+	}
+	return migration.Apply(ctx, runTx, sqlFS, migrations)
+}
+
+// LifecycleOption configures the install, upgrade and downgrade handlers.
+type LifecycleOption func(*lifecycleOptions)
+
+type lifecycleOptions struct {
+	logger func(context.Context) *slog.Logger
+}
+
+// WithLogger supplies the logger a failed hop is reported on (the SDK passes the
+// request logger, which carries module_id and request_id); default slog.Default.
+func WithLogger(logger func(context.Context) *slog.Logger) LifecycleOption {
+	return func(o *lifecycleOptions) { o.logger = logger }
+}
+
+func newLifecycleOptions(opts []LifecycleOption) lifecycleOptions {
+	o := lifecycleOptions{logger: func(context.Context) *slog.Logger { return slog.Default() }}
+	for _, opt := range opts {
+		opt(&o)
+	}
+	return o
+}
+
+// fail logs the CLASS of a failed hop at Warn — hop, scope, step, the status
+// answered, the app schema, the failing migration version and the Postgres SQLSTATE, never the
+// error text, which is the module's own and may carry tenant data — then answers.
+// The platform keeps only code=step_error, so the TB5 reinstall failure was
+// logged nowhere and had to be inferred. partial, when non-nil, is the
+// LifecycleResult the runner reached before the failure.
+func (o lifecycleOptions) fail(w http.ResponseWriter, ctx context.Context, hop string, scope migration.Scope, step string, status int, err error, partial *LifecycleResult) {
+	attrs := []any{"hop", hop, "scope", string(scope), "step", step, "status", status, "ledger", useLedger(ctx, scope)}
+	if schema := db.SchemaFrom(ctx); schema != "" { // the app: an identifier, not tenant data
+		attrs = append(attrs, "schema", schema)
+	}
+	var se *migration.StepError
+	if errors.As(err, &se) {
+		attrs = append(attrs, "version", se.Version)
+	}
+	var pe *pgconn.PgError
+	if errors.As(err, &pe) {
+		attrs = append(attrs, "sqlstate", pe.Code)
+	}
+	o.logger(ctx).Warn("lifecycle hop failed", attrs...)
+	if partial != nil {
+		httputil.JSON(w, status, LifecycleError{LifecycleResult: *partial, Error: err.Error()})
+		return
+	}
+	httputil.JSON(w, status, httputil.ErrorResponse{Error: err.Error()})
 }
 
 // runProvision runs the SDK-owned setup step, if any. Returns ok=false after
@@ -150,12 +236,12 @@ func InstallHandler(sqlFS fs.FS, scope migration.Scope, runTx migration.TxRunner
 // partial-apply parser expects — it leaves the install watermark at 0 so a
 // retry re-runs the whole install rather than resuming past a store that was
 // never created.
-func runProvision(w http.ResponseWriter, ctx context.Context, provision Provisioner) bool {
+func runProvision(w http.ResponseWriter, ctx context.Context, provision Provisioner, o lifecycleOptions, hop string, scope migration.Scope) bool {
 	if provision == nil {
 		return true
 	}
 	if err := provision(ctx); err != nil {
-		httputil.JSON(w, http.StatusInternalServerError, LifecycleError{Error: "provision: " + err.Error()})
+		o.fail(w, ctx, hop, scope, "provision", http.StatusInternalServerError, fmt.Errorf("provision: %w", err), &LifecycleResult{})
 		return false
 	}
 	return true
@@ -168,13 +254,13 @@ func runProvision(w http.ResponseWriter, ctx context.Context, provision Provisio
 //
 // Returns ok=false after writing the response (400 or 413) when the body
 // is present but malformed; callers must return without touching w again.
-func injectInstallContext(w http.ResponseWriter, r *http.Request) (context.Context, bool) {
+func injectInstallContext(w http.ResponseWriter, r *http.Request) (context.Context, InstallRequest, bool) {
 	ctx := r.Context()
 	var req InstallRequest
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		if !errors.Is(err, io.EOF) {
 			writeBodyDecodeError(w, err)
-			return ctx, false
+			return ctx, req, false
 		}
 		// An empty body is the dev path's legitimate shape, and it falls
 		// THROUGH to the shared folder rather than returning here: an absent
@@ -183,7 +269,8 @@ func injectInstallContext(w http.ResponseWriter, r *http.Request) (context.Conte
 		// early let the emptiest body of all skip the check below.
 		req = InstallRequest{}
 	}
-	return injectLifecycleContext(w, ctx, req)
+	ctx, ok := injectLifecycleContext(w, ctx, req)
+	return ctx, req, ok
 }
 
 // injectLifecycleContext folds an already-decoded install context (Schema +
@@ -278,11 +365,17 @@ func writeBodyDecodeError(w http.ResponseWriter, err error) {
 // search_path = schema — identical to InstallHandler. A bare {from, to}
 // body keeps the dev-tunnel env-pool behavior.
 //
+// On the ledger path (see InstallHandler) upgrade also BASELINES the ledger:
+// every migration at or below req.From is recorded without running (the
+// platform's watermark vouches for it), even for an empty window; recorded
+// versions of the window are skipped.
+//
 // provision runs here as well as on install, and BEFORE the (From, To] window
 // is even resolved: upgrade is the only lifecycle call an already-installed app
 // ever receives, so it is the only place SDK-owned per-app state can converge
 // for an install that predates it. An empty window must still provision.
-func UpgradeHandler(sqlFS fs.FS, scope migration.Scope, runTx migration.TxRunner, provision Provisioner) http.HandlerFunc {
+func UpgradeHandler(sqlFS fs.FS, scope migration.Scope, runTx migration.TxRunner, provision Provisioner, opts ...LifecycleOption) http.HandlerFunc {
+	o := newLifecycleOptions(opts)
 	return func(w http.ResponseWriter, r *http.Request) {
 		req, ok := decodeUpgradeRequest(w, r)
 		if !ok {
@@ -292,27 +385,28 @@ func UpgradeHandler(sqlFS fs.FS, scope migration.Scope, runTx migration.TxRunner
 		if !ok {
 			return
 		}
-		if !runProvision(w, ctx, provision) {
+		if !runProvision(w, ctx, provision, o, "upgrade", scope) {
 			return
 		}
 
 		migrations, err := migration.List(sqlFS, scope)
 		if err != nil {
-			httputil.JSON(w, http.StatusInternalServerError, httputil.ErrorResponse{Error: err.Error()})
+			o.fail(w, ctx, "upgrade", scope, "list", http.StatusInternalServerError, err, nil)
 			return
 		}
 		slice, err := migration.Slice(migrations, req.From, req.To)
+		var baseline []migration.Migration
+		if err == nil && useLedger(ctx, scope) {
+			baseline, err = migration.Through(migrations, req.From)
+		}
 		if err != nil {
-			httputil.JSON(w, http.StatusBadRequest, httputil.ErrorResponse{Error: err.Error()})
+			o.fail(w, ctx, "upgrade", scope, "window", http.StatusBadRequest, err, nil)
 			return
 		}
 
-		applied, err := migration.Apply(ctx, runTx, sqlFS, slice)
+		applied, err := applyMigrations(ctx, scope, runTx, sqlFS, slice, baseline)
 		if err != nil {
-			httputil.JSON(w, http.StatusInternalServerError, LifecycleError{
-				LifecycleResult: LifecycleResult{Applied: applied},
-				Error:           err.Error(),
-			})
+			o.fail(w, ctx, "upgrade", scope, "migrate", http.StatusInternalServerError, err, &LifecycleResult{Applied: applied})
 			return
 		}
 		httputil.JSON(w, http.StatusOK, LifecycleResult{Applied: applied})
@@ -322,8 +416,10 @@ func UpgradeHandler(sqlFS fs.FS, scope migration.Scope, runTx migration.TxRunner
 // DowngradeHandler reverts migrations between (req.To, req.From] in newest-first
 // order. Each migration must have a .down.sql or the request fails before any
 // SQL runs. Both fields must be migration numbers (see UpgradeHandler).
-// Schema + Credential in the body behave exactly as in UpgradeHandler.
-func DowngradeHandler(sqlFS fs.FS, scope migration.Scope, runTx migration.TxRunner) http.HandlerFunc {
+// Schema + Credential in the body behave exactly as in UpgradeHandler. On the
+// ledger path each reverted version's row is deleted with its down SQL.
+func DowngradeHandler(sqlFS fs.FS, scope migration.Scope, runTx migration.TxRunner, opts ...LifecycleOption) http.HandlerFunc {
+	o := newLifecycleOptions(opts)
 	return func(w http.ResponseWriter, r *http.Request) {
 		req, ok := decodeUpgradeRequest(w, r)
 		if !ok {
@@ -336,21 +432,28 @@ func DowngradeHandler(sqlFS fs.FS, scope migration.Scope, runTx migration.TxRunn
 
 		migrations, err := migration.List(sqlFS, scope)
 		if err != nil {
-			httputil.JSON(w, http.StatusInternalServerError, httputil.ErrorResponse{Error: err.Error()})
+			o.fail(w, ctx, "downgrade", scope, "list", http.StatusInternalServerError, err, nil)
 			return
 		}
 		slice, err := migration.SliceDown(migrations, req.From, req.To)
 		if err != nil {
-			httputil.JSON(w, http.StatusBadRequest, httputil.ErrorResponse{Error: err.Error()})
+			o.fail(w, ctx, "downgrade", scope, "window", http.StatusBadRequest, err, nil)
 			return
 		}
 
-		reverted, err := migration.ApplyDown(ctx, runTx, sqlFS, slice)
+		var reverted []string
+		if useLedger(ctx, scope) {
+			var baseline []migration.Migration
+			if baseline, err = migration.Through(migrations, req.From); err != nil {
+				o.fail(w, ctx, "downgrade", scope, "window", http.StatusBadRequest, err, nil)
+				return
+			}
+			reverted, err = migration.ApplyDownTracked(ctx, runTx, sqlFS, slice, baseline)
+		} else {
+			reverted, err = migration.ApplyDown(ctx, runTx, sqlFS, slice)
+		}
 		if err != nil {
-			httputil.JSON(w, http.StatusInternalServerError, LifecycleError{
-				LifecycleResult: LifecycleResult{Reverted: reverted},
-				Error:           err.Error(),
-			})
+			o.fail(w, ctx, "downgrade", scope, "revert", http.StatusInternalServerError, err, &LifecycleResult{Reverted: reverted})
 			return
 		}
 		httputil.JSON(w, http.StatusOK, LifecycleResult{Reverted: reverted})

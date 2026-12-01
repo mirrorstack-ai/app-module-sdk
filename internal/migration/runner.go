@@ -93,13 +93,13 @@ type TxRunner func(ctx context.Context, fn func(q db.Querier) error) error
 // Apply runs the given migrations in order, each inside its own transaction
 // via runTx. Returns the versions actually applied.
 //
-// The SDK is a stateless executor: it does NOT maintain a tracking table and
-// does NOT skip already-applied migrations. The platform owns the "which
-// versions are installed where" state in its control plane and decides the
-// exact {from, to} range to pass through the lifecycle endpoint. If the
-// platform asks to re-run a migration that was already applied, Postgres will
-// surface the duplicate error (e.g., "relation already exists") — that's a
-// platform bug, not an SDK bug.
+// Apply is the stateless executor: it does NOT maintain a tracking table and
+// does NOT skip already-applied migrations. It serves the paths that track
+// state elsewhere (the dev runner's schema_migrations) or have none (the
+// module-scope track, whose schema is shared by every app). The deployed
+// app-scope lifecycle uses ApplyTracked instead (ledger.go): a reinstall over
+// tables that uninstall kept cannot be told apart from a first install by the
+// platform's watermark alone, which is what the ledger is for.
 //
 // On the first failure, returns the partial applied list plus the error so
 // the platform can update its own state with what actually ran.
@@ -117,7 +117,7 @@ func Apply(ctx context.Context, runTx TxRunner, fsys fs.FS, migrations []Migrati
 	applied = make([]string, 0, len(migrations))
 	for _, mig := range migrations {
 		if err := runOneUp(ctx, runTx, fsys, mig); err != nil {
-			return applied, fmt.Errorf("mirrorstack/migration: apply %s: %w", mig.Version, err)
+			return applied, &StepError{Op: "apply", Version: mig.Version, Err: err}
 		}
 		applied = append(applied, mig.Version)
 	}
@@ -150,7 +150,7 @@ func ApplyDown(ctx context.Context, runTx TxRunner, fsys fs.FS, migrations []Mig
 	reverted = make([]string, 0, len(migrations))
 	for _, mig := range migrations {
 		if err := runOneDown(ctx, runTx, fsys, mig); err != nil {
-			return reverted, fmt.Errorf("mirrorstack/migration: revert %s: %w", mig.Version, err)
+			return reverted, &StepError{Op: "revert", Version: mig.Version, Err: err}
 		}
 		reverted = append(reverted, mig.Version)
 	}
