@@ -3,6 +3,7 @@ package db
 import (
 	"context"
 	"fmt"
+	"os"
 	"time"
 
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -25,12 +26,44 @@ const (
 // moduleCredentialKey). Different DB usernames separate pool cache keys
 // naturally — no flag on the struct is needed.
 type Credential struct {
-	Host      string    `json:"host"`
-	Port      int       `json:"port"`
-	Database  string    `json:"database"`
-	Username  string    `json:"username"`
-	Token     string    `json:"token"`
+	Host     string `json:"host"`
+	Port     int    `json:"port"`
+	Database string `json:"database"`
+	Username string `json:"username"`
+	Token    string `json:"token"`
+	// SSLMode is the libpq sslmode the platform vends WITH the endpoint, so
+	// the endpoint and its transport travel together: an RDS-IAM token is only
+	// accepted over TLS, a dev-sim Postgres speaks plaintext, and a module
+	// cannot tell which it was handed. Empty (a platform that predates the
+	// field) falls back to MS_MODULE_DB_SSLMODE, then "require".
+	SSLMode   string    `json:"sslMode,omitempty"`
 	ExpiresAt time.Time `json:"expiresAt,omitzero"`
+}
+
+// envSSLMode is the module-side fallback for a credential that carries no
+// SSLMode. A vended mode always wins: it describes the endpoint actually being
+// dialed, which the module's own environment cannot know.
+const envSSLMode = "MS_MODULE_DB_SSLMODE"
+
+// sslModes is libpq's full sslmode vocabulary, every value pgx accepts. A
+// vended value outside it is refused rather than formatted into the DSN, so a
+// mode can never smuggle another key=value pair into the connection string.
+var sslModes = map[string]bool{
+	"disable": true, "allow": true, "prefer": true,
+	"require": true, "verify-ca": true, "verify-full": true,
+}
+
+// effectiveSSLMode resolves the mode this credential dials with: the vended
+// SSLMode, else MS_MODULE_DB_SSLMODE, else "require" — unset always resolves to
+// the secure default, never to a silent plaintext downgrade.
+func (c Credential) effectiveSSLMode() string {
+	if c.SSLMode != "" {
+		return c.SSLMode
+	}
+	if mode := os.Getenv(envSSLMode); mode != "" {
+		return mode
+	}
+	return "require"
 }
 
 // CredentialProvider supplies renewable database credentials. Implementations
@@ -52,13 +85,18 @@ func (c Credential) validate() error {
 	if c.Host == "" || c.Port == 0 || c.Database == "" || c.Username == "" || c.Token == "" {
 		return fmt.Errorf("mirrorstack/db: credential missing required fields (host=%q port=%d db=%q user=%q)", c.Host, c.Port, c.Database, c.Username)
 	}
+	if c.SSLMode != "" && !sslModes[c.SSLMode] {
+		return fmt.Errorf("mirrorstack/db: credential for user=%s has unknown sslMode %q", c.Username, c.SSLMode)
+	}
 	return nil
 }
 
 // cacheKey returns the PoolCache key for this credential. Token is intentionally
 // excluded so token rotation reuses the existing pool rather than churning it.
+// The effective sslmode is part of the key: a pool dialed in one transport mode
+// must never serve a credential vended for another.
 func (c Credential) cacheKey() string {
-	return fmt.Sprintf("%s:%d/%s/%s", c.Host, c.Port, c.Database, c.Username)
+	return fmt.Sprintf("%s:%d/%s/%s?sslmode=%s", c.Host, c.Port, c.Database, c.Username, c.effectiveSSLMode())
 }
 
 // WithSchema returns a context with the app schema set.

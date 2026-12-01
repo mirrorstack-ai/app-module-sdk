@@ -3,7 +3,6 @@ package db
 import (
 	"context"
 	"fmt"
-	"os"
 	"sync"
 	"time"
 
@@ -202,16 +201,12 @@ func createPoolWithProvider(ctx context.Context, initial Credential, provider Cr
 func createPoolConfig(cred Credential, provider CredentialProvider) (*pgxpool.Config, error) {
 	// DSN intentionally excludes the password — any wrapped ParseConfig error
 	// would otherwise echo the full connection string into CloudWatch.
-	// sslmode defaults to require (prod: the RDS Proxy endpoint mandates TLS);
-	// a local dev-sim Postgres has no TLS, so the dev runner sets
-	// MS_MODULE_DB_SSLMODE=disable. Unset always resolves to the secure default.
-	sslmode := os.Getenv("MS_MODULE_DB_SSLMODE")
-	if sslmode == "" {
-		sslmode = "require"
-	}
+	// sslmode comes WITH the credential (the platform vends it next to the
+	// endpoint it describes); a credential without one falls back to
+	// MS_MODULE_DB_SSLMODE, then "require" — see Credential.effectiveSSLMode.
 	connStr := fmt.Sprintf(
 		"host=%s port=%d dbname=%s user=%s sslmode=%s",
-		cred.Host, cred.Port, cred.Database, cred.Username, sslmode,
+		cred.Host, cred.Port, cred.Database, cred.Username, cred.effectiveSSLMode(),
 	)
 	cfg, err := pgxpool.ParseConfig(connStr)
 	if err != nil {
@@ -232,7 +227,8 @@ func createPoolConfig(cred Credential, provider CredentialProvider) (*pgxpool.Co
 			if err := current.validate(); err != nil {
 				return err
 			}
-			if current.Host != cred.Host || current.Port != cred.Port || current.Database != cred.Database || current.Username != cred.Username {
+			if current.Host != cred.Host || current.Port != cred.Port || current.Database != cred.Database || current.Username != cred.Username ||
+				current.effectiveSSLMode() != cred.effectiveSSLMode() {
 				return fmt.Errorf("mirrorstack/db: renewable credential changed connection scope")
 			}
 			connCfg.Password = current.Token
