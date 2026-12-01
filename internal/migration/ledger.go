@@ -43,25 +43,32 @@ const preLedgerSQL = `SELECT NOT EXISTS (SELECT 1 FROM ` + ledgerTable + `)
 	AND EXISTS (SELECT 1 FROM information_schema.tables
 		WHERE table_schema = current_schema()
 		AND starts_with(table_name, '__MODULE_ID___')
-		AND table_name <> '` + ledgerTable + `')`
+		AND table_name NOT IN ('` + ledgerTable + `', '__MODULE_ID___contributions', '__MODULE_ID___audit_outbox'))`
 
-// alreadyExists reports a Postgres "this object already exists" error: 42710
-// duplicate_object (a constraint, a type), 42P07 duplicate_table (a table or
-// index), 42701 duplicate_column, 42723 duplicate_function, 42P06
-// duplicate_schema. Postgres raising one while the SDK re-runs a migration over
-// the module's kept tables is its own evidence that the migration's object is
-// already there, so the migration was applied before the ledger existed.
-// Deliberately NOT here: 42703/42P01 (undefined column or table: a later
-// migration renamed or dropped it). That says nothing about this migration's own
-// effect, so the SDK does not guess; the platform's watermark (appliedThrough)
-// or a repeatable migration covers that case.
-func alreadyExists(err error) bool {
+// schemaAlreadyAdvanced reports a Postgres error that says "the kept tables are
+// already past this migration", the evidence the SDK adopts on a pre-ledger app:
+//   - "already exists": 42710 duplicate_object (a constraint, a type), 42P07
+//     duplicate_table (a table or index), 42701 duplicate_column, 42723
+//     duplicate_function, 42P06 duplicate_schema: the migration's own object is
+//     already there.
+//   - "undefined": 42703 undefined_column, 42P01 undefined_table, 42704
+//     undefined_object: a LATER migration renamed or dropped what this one names
+//     (quiz-core 0001 indexes a column a later migration renamed).
+//
+// Both only count in the pre-ledger state (see preLedgerSQL): the module's tables
+// are there and the platform sent no watermark, so every migration ran before on
+// this app in order and the old install completed. On a fresh install, with
+// ledger rows, or with a platform watermark, the same error stays fatal. Every
+// adopted version is recorded baseline=true, so the guess is auditable in the
+// ledger and the platform's appliedThrough still replaces it when it is sent.
+// A syntax error, a permission error or anything else is never adopted.
+func schemaAlreadyAdvanced(err error) bool {
 	var pe *pgconn.PgError
 	if !errors.As(err, &pe) {
 		return false
 	}
 	switch pe.Code {
-	case "42710", "42P07", "42701", "42723", "42P06":
+	case "42710", "42P07", "42701", "42723", "42P06", "42703", "42P01", "42704":
 		return true
 	}
 	return false
@@ -106,7 +113,7 @@ func Through(migrations []Migration, version string) ([]Migration, error) {
 //
 // With no baseline on a pre-ledger app (no ledger row, but the module's tables
 // are there: see preLedgerSQL) a migration that fails with an "already exists"
-// error is ADOPTED: recorded baseline=true and the run continues. That is the
+// or "undefined column/table" error (schemaAlreadyAdvanced) is ADOPTED: recorded baseline=true and the run continues. That is the
 // reinstall after an uninstall on an SDK that predates the ledger, where the
 // platform sent no watermark. Any other failure still stops the call.
 func ApplyTracked(ctx context.Context, runTx TxRunner, fsys fs.FS, migrations, baseline []Migration) (applied []string, err error) {
@@ -138,7 +145,7 @@ func ApplyTracked(ctx context.Context, runTx TxRunner, fsys fs.FS, migrations, b
 		if err == nil {
 			err = runTx(ctx, func(q db.Querier) error { return runIfUnrecorded(ctx, q, mig, string(content)) })
 		}
-		if err != nil && adopt && alreadyExists(err) {
+		if err != nil && adopt && schemaAlreadyAdvanced(err) {
 			// The failed transaction rolled back whole; record the version on its own.
 			err = runTx(ctx, func(q db.Querier) error {
 				_, err := q.Exec(ctx, `INSERT INTO `+ledgerTable+` (version, name, baseline)

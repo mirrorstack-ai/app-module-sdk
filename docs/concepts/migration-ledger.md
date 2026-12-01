@@ -49,18 +49,19 @@ ledger. Two paths close it:
    recorded `baseline=true` and not run. The SDK half is built; the platform
    sending it is the follow-up (api-platform).
 2. Without it, the SDK checks the app is in the pre-ledger state (the ledger
-   holds no row AND the module already owns tables here) and **adopts** a
-   migration that fails with Postgres's own "already exists" error (SQLSTATE
-   42710, 42P07, 42701, 42723, 42P06): the error is the evidence the object is
-   there, the failed transaction rolled back whole, and the version is recorded
-   `baseline=true` and the run continues. A fresh install (no tables), a ledger
-   that already has rows, and every other failure still stop the call.
-
-Not covered, on purpose: a migration that fails with *undefined* column/table
-(42703, 42P01), such as an index on a column a later migration renamed. That
-says nothing about the migration's own effect, so the SDK does not guess; the
-platform's `appliedThrough` (path 1) or a guarded migration covers it
-(ms-app-modules#929 for quiz-core 0001 today).
+   holds no row AND the module already owns tables here, not counting the
+   SDK-owned `_contributions`, `_audit_outbox` and the ledger itself) and
+   **adopts** a migration that fails with Postgres's own schema evidence: an
+   "already exists" error (SQLSTATE 42710, 42P07, 42701, 42723, 42P06: the object
+   is there) or an "undefined" one (42703, 42P01, 42704: a later migration
+   renamed or dropped what this one names, e.g. quiz-core 0001 indexing a
+   renamed column). The failed transaction rolled back whole, and the version is
+   recorded `baseline=true` (auditable in the ledger) and the run continues. The
+   reasoning: in that state every migration already ran in order on this app and
+   the old install completed. A fresh install (no tables), a ledger that already
+   has rows, a platform watermark, and every other failure (syntax, permission)
+   still stop the call. This is a guess the SDK can audit, not prove: the
+   platform's `appliedThrough` (path 1) replaces it as soon as it is sent.
 
 Downgrade baselines from `from` the same way upgrade does, so a ledger born on a
 downgrade is not an empty one.

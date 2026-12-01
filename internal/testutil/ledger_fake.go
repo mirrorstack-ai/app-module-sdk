@@ -19,9 +19,13 @@ import (
 const NonRepeatable = "NONREPEATABLE"
 
 // UndefinedColumn marks a migration the fake always refuses with 42703, as an
-// index on a column a later migration renamed does: a failure that is not an
-// "already exists", which the SDK must not adopt.
+// index on a column a later migration renamed does: on a pre-ledger app the SDK
+// adopts it (the kept tables are past it), anywhere else it stays fatal.
 const UndefinedColumn = "UNDEFCOL"
+
+// SyntaxError marks a migration the fake always refuses with 42601: a real
+// defect no pre-ledger state excuses, which the SDK must never adopt.
+const SyntaxError = "SYNTAXERR"
 
 // FakeLedgerDB models just enough Postgres for the migration ledger (the table,
 // rollback on error, migrations counting their executions). The real-Postgres
@@ -65,6 +69,9 @@ func (f *FakeLedgerDB) Exec(_ context.Context, sql string, args ...any) (pgconn.
 	case strings.Contains(sql, "DELETE FROM __MODULE_ID___migration_ledger"):
 		delete(f.Rows, args[0].(string))
 	default:
+		if strings.Contains(sql, SyntaxError) {
+			return pgconn.CommandTag{}, &pgconn.PgError{Code: "42601", Message: "syntax: SECRET-ROW-TEXT"}
+		}
 		if strings.Contains(sql, UndefinedColumn) {
 			return pgconn.CommandTag{}, &pgconn.PgError{Code: "42703", Message: "no column: SECRET-ROW-TEXT"}
 		}

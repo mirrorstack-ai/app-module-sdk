@@ -133,8 +133,9 @@ func TestApplyTracked_AdoptsAnAlreadyAppliedMigrationOnAPreLedgerApp(t *testing.
 }
 
 // Adoption is narrow: no kept tables (a fresh install: a duplicate is a real
-// module bug), a ledger that already holds rows, and any error that is not an
-// "already exists" all still fail the step.
+// module bug), a ledger that already holds rows, and any error that is not
+// schema evidence (already exists / undefined column or table) all still fail
+// the step.
 func TestApplyTracked_AdoptionStaysNarrow(t *testing.T) {
 	ctx := context.Background()
 	fsys, ms, db := setup(t)
@@ -151,16 +152,56 @@ func TestApplyTracked_AdoptionStaysNarrow(t *testing.T) {
 		t.Errorf("a ledger with rows must not adopt")
 	}
 
+	// A real defect is never adopted, pre-ledger state or not.
+	fs4 := fstest.MapFS{
+		"sql/app/0001_a.up.sql":   {Data: []byte("SELEKT -- " + testutil.SyntaxError)},
+		"sql/app/0001_a.down.sql": {Data: []byte("SELECT 1")},
+	}
+	ms4, _ := List(fs4, ScopeApp)
+	db4 := testutil.NewFakeLedgerDB()
+	db4.Tables = true
+	var pe *pgconn.PgError
+	if _, err := ApplyTracked(ctx, db4.RunTx, fs4, ms4, nil); !errors.As(err, &pe) || pe.Code != "42601" || len(db4.Rows) != 0 {
+		t.Errorf("a syntax error must stay fatal and record nothing: %v, rows = %v", err, db4.Rows)
+	}
+
+	// The undefined-column case is adopted only in the pre-ledger state: a fresh
+	// install, or a platform watermark that did not cover it, still fails.
 	fs3 := fstest.MapFS{
 		"sql/app/0001_a.up.sql":   {Data: []byte("CREATE INDEX i ON t (renamed) -- " + testutil.UndefinedColumn)},
 		"sql/app/0001_a.down.sql": {Data: []byte("DROP INDEX i")},
 	}
 	ms3, _ := List(fs3, ScopeApp)
-	db3 := testutil.NewFakeLedgerDB()
-	db3.Tables = true
-	var pe *pgconn.PgError
+	db3 := testutil.NewFakeLedgerDB() // no Tables: fresh install
 	if _, err := ApplyTracked(ctx, db3.RunTx, fs3, ms3, nil); !errors.As(err, &pe) || pe.Code != "42703" || len(db3.Rows) != 0 {
-		t.Errorf("an undefined-column failure must stay fatal and record nothing: %v, rows = %v", err, db3.Rows)
+		t.Errorf("an undefined-column failure on a fresh install must stay fatal: %v, rows = %v", err, db3.Rows)
+	}
+}
+
+// The quiz-core reinstall (TB5): 0001 indexes a column a later migration
+// renamed, so on the kept tables it answers 42703. On a pre-ledger app with no
+// watermark it is adopted (baseline=true), the rest run, and the next reinstall
+// is a no-op.
+func TestApplyTracked_AdoptsAnUndefinedColumnOnAPreLedgerApp(t *testing.T) {
+	ctx := context.Background()
+	fsys := fstest.MapFS{
+		"sql/app/0001_a.up.sql":   {Data: []byte("CREATE INDEX i ON t (renamed) -- " + testutil.UndefinedColumn)},
+		"sql/app/0001_a.down.sql": {Data: []byte("DROP INDEX i")},
+		"sql/app/0002_b.up.sql":   {Data: []byte("SELECT 2")},
+		"sql/app/0002_b.down.sql": {Data: []byte("SELECT -2")},
+	}
+	ms, _ := List(fsys, ScopeApp)
+	db := testutil.NewFakeLedgerDB()
+	db.Tables = true
+	got, err := ApplyTracked(ctx, db.RunTx, fsys, ms, nil)
+	if err != nil || !reflect.DeepEqual(got, []string{"0001", "0002"}) {
+		t.Fatalf("reinstall = %v, %v; want both in effect", got, err)
+	}
+	if !db.Rows["0001"] || db.Rows["0002"] {
+		t.Errorf("rows = %v; want 0001 recorded as baseline (adopted), 0002 as run", db.Rows)
+	}
+	if again, err := ApplyTracked(ctx, db.RunTx, fsys, ms, nil); err != nil || len(again) != 2 {
+		t.Errorf("second reinstall = %v, %v", again, err)
 	}
 }
 

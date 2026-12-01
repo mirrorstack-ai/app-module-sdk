@@ -106,7 +106,7 @@ func TestFailedHopLogsTheClassNotTheText(t *testing.T) {
 		t.Fatalf("status = %d, want 500", rec.Code)
 	}
 	line := buf.String()
-	for _, want := range []string{"level=WARN", "hop=install", "scope=app", "step=migrate", "status=500", "version=0002", "sqlstate=42710", "ledger=true", "module_id=mtest"} {
+	for _, want := range []string{"level=WARN", "hop=install", "scope=app", "step=migrate", "status=500", "version=0002", "sqlstate=42710", "ledger=true", "module_id=mtest", "schema=app_a1"} {
 		if !strings.Contains(line, want) {
 			t.Errorf("log line missing %q:\n%s", want, line)
 		}

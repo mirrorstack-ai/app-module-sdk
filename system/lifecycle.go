@@ -202,13 +202,16 @@ func newLifecycleOptions(opts []LifecycleOption) lifecycleOptions {
 }
 
 // fail logs the CLASS of a failed hop at Warn — hop, scope, step, the status
-// answered, the failing migration version and the Postgres SQLSTATE, never the
+// answered, the app schema, the failing migration version and the Postgres SQLSTATE, never the
 // error text, which is the module's own and may carry tenant data — then answers.
 // The platform keeps only code=step_error, so the TB5 reinstall failure was
 // logged nowhere and had to be inferred. partial, when non-nil, is the
 // LifecycleResult the runner reached before the failure.
 func (o lifecycleOptions) fail(w http.ResponseWriter, ctx context.Context, hop string, scope migration.Scope, step string, status int, err error, partial *LifecycleResult) {
 	attrs := []any{"hop", hop, "scope", string(scope), "step", step, "status", status, "ledger", useLedger(ctx, scope)}
+	if schema := db.SchemaFrom(ctx); schema != "" { // the app: an identifier, not tenant data
+		attrs = append(attrs, "schema", schema)
+	}
 	var se *migration.StepError
 	if errors.As(err, &se) {
 		attrs = append(attrs, "version", se.Version)
