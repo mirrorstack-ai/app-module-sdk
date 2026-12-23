@@ -81,11 +81,9 @@ func (m *Module) Start() error {
 	if port == "" {
 		port = "8080"
 	}
-	// Decided before anything touches the database: a module that may not
-	// serve must not migrate first.
-	addr, err := localListenAddr(port)
-	if err != nil {
-		return err
+	addr := localListenAddr(port)
+	if !auth.SecretConfigured() {
+		m.logger.Printf("no platform secret: local development mode, requests need no sign-in; this computer only unless %s=1", localListenAllEnv)
 	}
 
 	if m.devMode {
@@ -181,25 +179,19 @@ func requireInternalSecret() error {
 	return nil
 }
 
-// localListenAllEnv opens a local module to every network interface. It is for
-// a container whose port is published to the host.
+// localListenAllEnv opens a local module to every network interface and drops
+// localDevCORS's Host check. It is for a container whose port is published.
 const localListenAllEnv = "MS_LOCAL_LISTEN_ALL"
 
-// localListenAddr picks the address of the plain-HTTP server. Without a platform
-// secret the routes are open for local development, so the module starts only
-// with MS_LOCAL_DB_URL (which `mirrorstack dev` sets) and listens on loopback.
-func localListenAddr(port string) (string, error) {
-	if auth.SecretConfigured() {
-		return ":" + port, nil
+// localListenAddr is the address of a server outside Lambda. With a platform
+// secret it is every interface. Without one the module is for local development,
+// so it listens on loopback unless MS_LOCAL_LISTEN_ALL=1 (a container with a
+// published port).
+func localListenAddr(port string) string {
+	if auth.SecretConfigured() || os.Getenv(localListenAllEnv) == "1" {
+		return ":" + port
 	}
-	if os.Getenv("MS_LOCAL_DB_URL") == "" {
-		return "", errors.New("mirrorstack: not starting without a platform secret — set MS_PLATFORM_TOKEN / MS_INTERNAL_SECRET, " +
-			"or for local development set MS_LOCAL_DB_URL (`mirrorstack dev` does)")
-	}
-	if os.Getenv(localListenAllEnv) == "1" {
-		return ":" + port, nil
-	}
-	return "127.0.0.1:" + port, nil
+	return "127.0.0.1:" + port
 }
 
 // Close cleans up resources.

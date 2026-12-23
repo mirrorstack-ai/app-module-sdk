@@ -38,31 +38,30 @@ func startResult(t *testing.T) error {
 	}
 }
 
-func TestStartWithoutSecretOrLocalDatabaseFails(t *testing.T) {
-	localDevEnv(t, "")
-	t.Setenv("PORT", "0")
-	if err := startResult(t); err == nil || !strings.Contains(err.Error(), "MS_LOCAL_DB_URL") {
-		t.Fatalf("Start() = %v; want a refusal naming MS_LOCAL_DB_URL", err)
-	}
-}
-
-func TestStartWithLocalDatabaseListensOnLoopback(t *testing.T) {
-	localDevEnv(t, "postgres://localhost:5433/mirrorstack")
-	// Holding the loopback port makes Start report the address it asked for.
-	held, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer held.Close()
-	_, port, _ := net.SplitHostPort(held.Addr().String())
-	t.Setenv("PORT", port)
-	if err := startResult(t); err == nil || !strings.Contains(err.Error(), "127.0.0.1:"+port) {
-		t.Fatalf("Start() = %v; want it to listen on 127.0.0.1:%s", err, port)
+func TestStartWithoutSecretListensOnLoopback(t *testing.T) {
+	for name, localDBURL := range map[string]string{
+		"no database":    "",
+		"local database": "postgres://localhost:5433/mirrorstack",
+	} {
+		t.Run(name, func(t *testing.T) {
+			localDevEnv(t, localDBURL)
+			// The port is taken, so Start returns and its error names the address it tried.
+			held, err := net.Listen("tcp", "127.0.0.1:0")
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer held.Close()
+			_, port, _ := net.SplitHostPort(held.Addr().String())
+			t.Setenv("PORT", port)
+			if err := startResult(t); err == nil || !strings.Contains(err.Error(), "127.0.0.1:"+port) {
+				t.Fatalf("Start() = %v; want it to listen on 127.0.0.1:%s", err, port)
+			}
+		})
 	}
 }
 
 func TestLocalListenAddr(t *testing.T) {
-	localDevEnv(t, "postgres://localhost:5433/mirrorstack")
+	localDevEnv(t, "")
 	for _, tc := range []struct{ secret, listenAll, want string }{
 		{want: "127.0.0.1:8080"},
 		{listenAll: "0", want: "127.0.0.1:8080"},
@@ -71,8 +70,8 @@ func TestLocalListenAddr(t *testing.T) {
 	} {
 		t.Setenv("MS_INTERNAL_SECRET", tc.secret)
 		t.Setenv(localListenAllEnv, tc.listenAll)
-		if got, err := localListenAddr("8080"); err != nil || got != tc.want {
-			t.Errorf("secret=%q listenAll=%q: localListenAddr = %q, %v; want %q", tc.secret, tc.listenAll, got, err, tc.want)
+		if got := localListenAddr("8080"); got != tc.want {
+			t.Errorf("secret=%q listenAll=%q: localListenAddr = %q; want %q", tc.secret, tc.listenAll, got, tc.want)
 		}
 	}
 }
@@ -118,5 +117,41 @@ func TestLocalDevAcceptsOnlyLocalAndConsoleOrigins(t *testing.T) {
 
 	if serve(http.MethodPost, ""); !reached {
 		t.Error("a request without an Origin header must be served")
+	}
+}
+
+// A real server: the check is for requests that arrived over a connection.
+func TestLocalDevRefusesAForeignHost(t *testing.T) {
+	localDevEnv(t, "")
+	serve := func(host string) int {
+		srv := httptest.NewServer(localDevCORS(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {})))
+		defer srv.Close()
+		req, err := http.NewRequestWithContext(context.Background(), http.MethodGet, srv.URL+"/platform/users", nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Host = host
+		res, err := srv.Client().Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer res.Body.Close()
+		return res.StatusCode
+	}
+
+	for _, host := range []string{"evil.example:8080", "localhost.evil.example", "192.168.1.5:9080"} {
+		if code := serve(host); code != http.StatusForbidden {
+			t.Errorf("Host %q: code=%d; want 403", host, code)
+		}
+	}
+	for _, host := range []string{"localhost:9080", "LOCALHOST", "127.0.0.1:8080", "[::1]:8080", "[::1]"} {
+		if code := serve(host); code != http.StatusOK {
+			t.Errorf("Host %q: code=%d; want 200", host, code)
+		}
+	}
+
+	t.Setenv(localListenAllEnv, "1")
+	if code := serve("module:8080"); code != http.StatusOK {
+		t.Errorf("Host module:8080 with %s=1: code=%d; want 200", localListenAllEnv, code)
 	}
 }

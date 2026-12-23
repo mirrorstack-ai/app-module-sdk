@@ -9,7 +9,7 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 
 ### Changed
 
-- **A module without a platform secret is for local development only.** It starts only when `MS_LOCAL_DB_URL` is set (`mirrorstack dev` sets it), listens on `127.0.0.1`, and takes cross-origin requests from localhost and the MirrorStack consoles only. In a container whose port is published, set `MS_LOCAL_LISTEN_ALL=1`.
+- **A module without a platform secret is for local development only.** It listens on `127.0.0.1`, takes cross-origin requests from localhost and the MirrorStack consoles only, and a request a server accepted must name `localhost`, `127.0.0.1` or `[::1]` as its Host. In a container whose port is published, set `MS_LOCAL_LISTEN_ALL=1`: it listens on every address and drops the Host rule.
 - **`ms.Call` and `ms.CallWithOptions` check their target and path.** The target is one module id or slug; the path is a clean route starting with `/`, optionally followed by a query.
 
 ### Added
