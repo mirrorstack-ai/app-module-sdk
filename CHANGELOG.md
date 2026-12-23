@@ -7,6 +7,15 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 
 ## [Unreleased]
 
+### Changed
+
+- **A module without a platform secret is for local development only.** It starts only when `MS_LOCAL_DB_URL` is set (`mirrorstack dev` sets it), listens on `127.0.0.1`, and takes cross-origin requests from localhost and the MirrorStack consoles only. In a container whose port is published, set `MS_LOCAL_LISTEN_ALL=1`.
+- **`ms.Call` and `ms.CallWithOptions` check their target and path.** The target is one module id or slug; the path is a clean route starting with `/`, optionally followed by a query.
+
+### Added
+
+- **`PresignPutMax(ctx, key, contentType, size, maxSize, expires)`** signs an upload address for exactly `size` bytes and refuses zero or more than `maxSize`. It is part of `storage.Storer`: an implementation of that interface outside the SDK must add it.
+
 ### Fixed
 
 - **Reinstalling a module no longer depends on its migrations being repeatable (#276).** Uninstall keeps a module's per-app tables but the platform's watermark goes with the install row, so a reinstall re-ran every `sql/app` migration and failed (500, `step_error`) on the first one that is not repeatable (TB5 2026-11-30: user-core 0004, quiz-core). On the deployed app-scope path the SDK now keeps a `<module id>_migration_ledger` table in the app schema, written in the same transaction as each migration: install skips recorded versions, upgrade baselines it from the platform's `from`, downgrade deletes reverted rows. An app uninstalled BEFORE its module ships the ledger (tables, no ledger) reinstalls too: the install body accepts an optional `appliedThrough` watermark (baselines at or below it), and without it a migration Postgres rejects with schema evidence over the module's kept tables ("already exists", or an undefined column/table such as quiz-core 0001) is adopted, recorded `baseline=true`. Downgrade baselines from `from`. Module scope and the dev tunnel are unchanged; the wire change is one optional field. See `docs/concepts/migration-ledger.md`.
