@@ -120,13 +120,18 @@ func TestLocalDevAcceptsOnlyLocalAndConsoleOrigins(t *testing.T) {
 	}
 }
 
-// A real server: the check is for requests that arrived over a connection.
+// A real server and the router of a real module: the check is for requests
+// that arrived over a connection, and New must switch it on.
 func TestLocalDevRefusesAForeignHost(t *testing.T) {
 	localDevEnv(t, "")
 	serve := func(host string) int {
-		srv := httptest.NewServer(localDevCORS(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {})))
+		m, err := New(Config{ID: "m14b4db3ac7f34e6a880ebc763cb3ca55"})
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		srv := httptest.NewServer(m.Router())
 		defer srv.Close()
-		req, err := http.NewRequestWithContext(context.Background(), http.MethodGet, srv.URL+"/platform/users", nil)
+		req, err := http.NewRequestWithContext(context.Background(), http.MethodGet, srv.URL+"/__mirrorstack/health", nil)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -153,5 +158,11 @@ func TestLocalDevRefusesAForeignHost(t *testing.T) {
 	t.Setenv(localListenAllEnv, "1")
 	if code := serve("module:8080"); code != http.StatusOK {
 		t.Errorf("Host module:8080 with %s=1: code=%d; want 200", localListenAllEnv, code)
+	}
+
+	t.Setenv(localListenAllEnv, "")
+	t.Setenv("MS_INTERNAL_SECRET", "s")
+	if code := serve("module:8080"); code != http.StatusOK {
+		t.Errorf("Host module:8080 with a platform secret: code=%d; want 200", code)
 	}
 }

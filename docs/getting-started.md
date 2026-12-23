@@ -37,7 +37,7 @@ Drop any file whose feature you aren't using. No edits to `main.go` required; th
 
 ## 3. Run it
 
-Without a secret the module is for local development only: it listens on `127.0.0.1` and answers a Host of `localhost`, `127.0.0.1` or `[::1]`. In a container with a published port, set `MS_LOCAL_LISTEN_ALL=1`.
+Without a secret the module is for local development only: it listens on `127.0.0.1` and answers a Host of `localhost`, `127.0.0.1` or `[::1]`. In a container you start yourself with a published port, set `MS_LOCAL_LISTEN_ALL=1`; `mirrorstack dev` does not need it.
 
 ```bash
 MS_INTERNAL_SECRET=dev go run .
