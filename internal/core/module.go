@@ -68,7 +68,7 @@ func New(cfg Config) (*Module, error) {
 
 	// Local-dev CORS: when NO platform-secret source is configured (i.e. the
 	// auth/PlatformAuth + InternalAuth + proxy-guard bypass branch is active),
-	// echo the request Origin so a module's React bundle running on the
+	// allow localhost and console origins so a module's React bundle running on the
 	// platform's domain (e.g. localhost:3001) can fetch the module's
 	// own /platform/* and /me endpoints cross-origin. Wildcard "*"
 	// won't do — the bundle's api.ts uses credentials: 'include' for

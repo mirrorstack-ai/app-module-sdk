@@ -77,6 +77,17 @@ func (m *Module) Start() error {
 		return err
 	}
 
+	port := os.Getenv("PORT")
+	if port == "" {
+		port = "8080"
+	}
+	// Decided before anything touches the database: a module that may not
+	// serve must not migrate first.
+	addr, err := localListenAddr(port)
+	if err != nil {
+		return err
+	}
+
 	if m.devMode {
 		if err := m.applyDevMigrations(context.Background()); err != nil {
 			return err
@@ -92,11 +103,6 @@ func (m *Module) Start() error {
 	// creates it per app schema in provisionDevAppSchema, which is what serves
 	// the tunnel's schema-less install body.
 
-	port := os.Getenv("PORT")
-	if port == "" {
-		port = "8080"
-	}
-	addr := ":" + port
 	m.logger.Printf("%s module (%s) listening on %s", m.config.Name, m.config.ID, addr)
 	if err := http.ListenAndServe(addr, m.router); err != nil && !errors.Is(err, http.ErrServerClosed) {
 		return err
@@ -173,6 +179,27 @@ func requireInternalSecret() error {
 		return errors.New("mirrorstack: no platform secret set (MS_PLATFORM_TOKEN / MS_INTERNAL_SECRET) — required for platform routes in Lambda mode")
 	}
 	return nil
+}
+
+// localListenAllEnv opens a local module to every network interface. It is for
+// a container whose port is published to the host.
+const localListenAllEnv = "MS_LOCAL_LISTEN_ALL"
+
+// localListenAddr picks the address of the plain-HTTP server. Without a platform
+// secret the routes are open for local development, so the module starts only
+// with MS_LOCAL_DB_URL (which `mirrorstack dev` sets) and listens on loopback.
+func localListenAddr(port string) (string, error) {
+	if auth.SecretConfigured() {
+		return ":" + port, nil
+	}
+	if os.Getenv("MS_LOCAL_DB_URL") == "" {
+		return "", errors.New("mirrorstack: not starting without a platform secret — set MS_PLATFORM_TOKEN / MS_INTERNAL_SECRET, " +
+			"or for local development set MS_LOCAL_DB_URL (`mirrorstack dev` does)")
+	}
+	if os.Getenv(localListenAllEnv) == "1" {
+		return ":" + port, nil
+	}
+	return "127.0.0.1:" + port, nil
 }
 
 // Close cleans up resources.

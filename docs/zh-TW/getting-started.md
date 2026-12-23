@@ -37,6 +37,8 @@ Template 採用 hook pattern,每個 feature 會自己註冊自己,所以直接�
 
 ## 3. 跑起來
 
+沒有 secret 時,module 只在本機開發模式啟動:要設定 `MS_LOCAL_DB_URL`(`mirrorstack dev` 會設定),而且只聽 `127.0.0.1`。在有對外開 port 的 container 裡,再設定 `MS_LOCAL_LISTEN_ALL=1`。
+
 ```bash
 MS_INTERNAL_SECRET=dev go run .
 # template module (template) listening on :8080

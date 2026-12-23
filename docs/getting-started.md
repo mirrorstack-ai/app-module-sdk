@@ -37,6 +37,8 @@ Drop any file whose feature you aren't using. No edits to `main.go` required; th
 
 ## 3. Run it
 
+Without a secret the module starts only for local development: set `MS_LOCAL_DB_URL` (`mirrorstack dev` does) and it listens on `127.0.0.1`. In a container with a published port, also set `MS_LOCAL_LISTEN_ALL=1`.
+
 ```bash
 MS_INTERNAL_SECRET=dev go run .
 # template module (template) listening on :8080
