@@ -7,10 +7,15 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"net"
 	"net/http"
+	"net/url"
+	"os"
+	"strings"
 
 	"github.com/mirrorstack-ai/app-module-sdk/httpx"
 	"github.com/mirrorstack-ai/app-module-sdk/internal/contributions"
+	"github.com/mirrorstack-ai/app-module-sdk/internal/httputil"
 )
 
 // This file holds contribution slots: declaring them, and reading what others registered.
@@ -111,17 +116,31 @@ func StoredContributions(ctx context.Context, slot string) ([]contributions.Cont
 	return mustDefault("StoredContributions").StoredContributions(ctx, slot)
 }
 
-// localDevCORS echoes the request Origin (with credentials) and answers
-// OPTIONS preflights. Installed on the module router only when no
+// localDevCORS answers cross-origin requests from localhost and the MirrorStack
+// consoles, preflights included, and refuses every other Origin. A request
+// without an Origin header passes. Unless MS_LOCAL_LISTEN_ALL=1, a request that
+// arrived at a server must also name this computer in its Host; an in-process
+// call (a unit test, the Lambda envelope) never crossed the network. Installed on the module router only when no
 // platform-secret source is configured (auth.SecretConfigured() == false) —
 // gated parallel to the auth/proxy-guard bypasses so it is never active in
 // tunnel/prod, regardless of which secret env var carries the token.
 func localDevCORS(next http.Handler) http.Handler {
+	anyHost := os.Getenv(localListenAllEnv) == "1"
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		// net/http sets this key on every request a server accepted.
+		served := r.Context().Value(http.LocalAddrContextKey) != nil
+		if served && !anyHost && !isLocalHost(r.Host) {
+			httputil.JSON(w, http.StatusForbidden, httputil.ErrorResponse{Error: "host not allowed in local development"})
+			return
+		}
 		if origin := r.Header.Get("Origin"); origin != "" {
+			w.Header().Add("Vary", "Origin")
+			if !isLocalDevOrigin(origin) {
+				httputil.JSON(w, http.StatusForbidden, httputil.ErrorResponse{Error: "origin not allowed in local development"})
+				return
+			}
 			w.Header().Set("Access-Control-Allow-Origin", origin)
 			w.Header().Set("Access-Control-Allow-Credentials", "true")
-			w.Header().Add("Vary", "Origin")
 		}
 		if r.Method == http.MethodOptions {
 			w.Header().Set("Access-Control-Allow-Methods", "GET, POST, PUT, DELETE, OPTIONS")
@@ -132,4 +151,35 @@ func localDevCORS(next http.Handler) http.Handler {
 		}
 		next.ServeHTTP(w, r)
 	})
+}
+
+// isLocalHost reports whether a Host header names this computer: localhost,
+// 127.0.0.1 or [::1], with any port.
+func isLocalHost(host string) bool {
+	switch strings.ToLower((&url.URL{Host: host}).Hostname()) {
+	case "localhost", "127.0.0.1", "::1":
+		return true
+	}
+	return false
+}
+
+// consoleOrigins are the MirrorStack consoles that may call a local module.
+var consoleOrigins = map[string]bool{
+	"https://apps.mirrorstack.ai":          true,
+	"https://account.mirrorstack.ai":       true,
+	"https://apps.alpha.mirrorstack.ai":    true,
+	"https://account.alpha.mirrorstack.ai": true,
+}
+
+func isLocalDevOrigin(origin string) bool {
+	if consoleOrigins[origin] {
+		return true
+	}
+	u, err := url.Parse(origin)
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") {
+		return false
+	}
+	host := u.Hostname()
+	ip := net.ParseIP(host)
+	return host == "localhost" || (ip != nil && ip.IsLoopback())
 }
