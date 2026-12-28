@@ -13,6 +13,7 @@ import (
 	"os"
 	pathpkg "path"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strings"
 	"time"
@@ -157,6 +158,10 @@ func resolveDevModuleURL(slug, path string) string {
 	return strings.TrimRight(base, "/") + "/_m/" + url.PathEscape(slug) + path
 }
 
+// targetModuleIDPattern is one URL path segment: a module id, its UUID form or
+// a slug.
+var targetModuleIDPattern = regexp.MustCompile(`^[A-Za-z0-9_-]+$`)
+
 // Call makes one server-mediated module-to-module hop through the platform
 // dispatch. It marshals body to JSON (omitted for a nil body), POST/GET/etc to
 // the resolved dispatch URL scoped to the current app, and decodes the JSON
@@ -187,6 +192,13 @@ func (m *Module) Call(ctx context.Context, targetModuleID, method, path string, 
 func (m *Module) CallWithOptions(ctx context.Context, targetModuleID, method, path string, body, out any, options CallOptions) error {
 	if options.MaxResponseBytes < 0 {
 		return errors.New("ms.CallWithOptions: MaxResponseBytes must be non-negative")
+	}
+	if !targetModuleIDPattern.MatchString(targetModuleID) {
+		return fmt.Errorf("ms.Call: %q is not a module id", targetModuleID)
+	}
+	// The path is not echoed: its query may carry a credential.
+	if _, _, ok := parseCallPath(path); !ok {
+		return errors.New("ms.Call: path must be a clean route that starts with '/', optionally followed by a query")
 	}
 	appID := AppID(ctx)
 	return m.callURLWithOptions(ctx, appID, method, resolveCallURLFor(ctx, targetModuleID, path), path, body, out, 0, options)
@@ -457,9 +469,22 @@ func isInternalCallPath(raw string) bool {
 }
 
 func isCanonicalCallPath(raw, prefix string) bool {
-	u, err := url.ParseRequestURI(raw)
-	if err != nil || u.IsAbs() || u.Host != "" || u.Fragment != "" {
+	path, cleaned, ok := parseCallPath(raw)
+	// A trailing slash is accepted on the bare prefix only.
+	if !ok || (cleaned != path && !(path == prefix+"/" && cleaned == prefix)) {
 		return false
+	}
+	return path == prefix || strings.HasPrefix(path, prefix+"/")
+}
+
+// parseCallPath accepts a request target that the receiving HTTP stack resolves
+// exactly as written: rooted, without dot segments, doubled slashes or encoded
+// separators. It returns the decoded path and its cleaned form, which differ
+// only by a trailing slash.
+func parseCallPath(raw string) (path, cleaned string, ok bool) {
+	u, err := url.ParseRequestURI(raw)
+	if err != nil || u.IsAbs() || u.Host != "" || u.Fragment != "" || !strings.HasPrefix(u.Path, "/") {
+		return "", "", false
 	}
 	// Classify the PATH only, never the query. A query value legitimately carries
 	// %2f/%2e/%5c — an encoded redirect_uri, a base64 blob, a signed token — and
@@ -471,13 +496,13 @@ func isCanonicalCallPath(raw, prefix string) bool {
 	if strings.Contains(u.Path, "\\") || strings.Contains(lowerPath, "%2f") ||
 		strings.Contains(lowerPath, "%2e") || strings.Contains(lowerPath, "%23") ||
 		strings.Contains(lowerPath, "%5c") {
-		return false
+		return "", "", false
 	}
-	cleaned := pathpkg.Clean(u.Path)
-	if cleaned != u.Path && !(u.Path == prefix+"/" && cleaned == prefix) {
-		return false
+	cleaned = pathpkg.Clean(u.Path)
+	if cleaned != u.Path && cleaned+"/" != u.Path {
+		return "", "", false
 	}
-	return u.Path == prefix || strings.HasPrefix(u.Path, prefix+"/")
+	return u.Path, cleaned, true
 }
 
 // CallGet is Call specialized to GET (no request body). path carries any raw

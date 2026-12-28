@@ -38,6 +38,8 @@ import (
 // the only implementation in the workspace.
 type Storer interface {
 	PresignPut(ctx context.Context, key, contentType string, expires time.Duration) (string, error)
+	// PresignPutMax is PresignPut for an upload of a declared, capped size.
+	PresignPutMax(ctx context.Context, key, contentType string, size, maxSize int64, expires time.Duration) (string, error)
 	PresignGet(ctx context.Context, key string, expires time.Duration) (string, error)
 	// Get reads an object the MODULE needs, over the S3 API. Distinct from
 	// PresignGet, which builds a URL for a VIEWER against the client-facing
@@ -256,6 +258,10 @@ func (c *Client) ForApp(_, _ string) *Client {
 // default.
 var ErrContentTypeRequired = errors.New("mirrorstack/storage: presign put requires a content type")
 
+// ErrUploadSize is returned by PresignPutMax when the declared size is zero,
+// negative or above the caller's maximum.
+var ErrUploadSize = errors.New("mirrorstack/storage: upload size must be above zero and no more than the maximum")
+
 // ErrNoCredential is returned when PresignPut/PresignGet is called without storage credentials.
 // A deployed invocation must receive credentials regardless of route class;
 // public delivery routes may legitimately use storage too.
@@ -309,7 +315,8 @@ func (c *Client) presignTTL(ctx context.Context, requested time.Duration) (time.
 	return requested, nil
 }
 
-// PresignPut generates a presigned S3 PUT URL for uploading a file.
+// PresignPut generates a presigned S3 PUT URL for uploading a file. It does not
+// limit the size: use PresignPutMax for an upload from a user.
 //
 // 🔴 contentType IS PART OF THE SIGNATURE, AND THAT IS THE WHOLE POINT OF THIS
 // PARAMETER. It used to be absent, so the type was whatever the CLIENT sent —
@@ -332,6 +339,20 @@ func (c *Client) presignTTL(ctx context.Context, requested time.Duration) (time.
 // parameter exists to end.
 // Requires storage credentials in context (Platform/Internal routes only).
 func (c *Client) PresignPut(ctx context.Context, key, contentType string, expires time.Duration) (string, error) {
+	return c.presignPut(ctx, key, contentType, nil, expires)
+}
+
+// PresignPutMax is PresignPut with the exact length signed: S3 refuses a PUT of
+// any other length. size is what the uploader says it will send (a browser's
+// File.size); maxSize is the most the module accepts.
+func (c *Client) PresignPutMax(ctx context.Context, key, contentType string, size, maxSize int64, expires time.Duration) (string, error) {
+	if size <= 0 || size > maxSize {
+		return "", ErrUploadSize
+	}
+	return c.presignPut(ctx, key, contentType, &size, expires)
+}
+
+func (c *Client) presignPut(ctx context.Context, key, contentType string, size *int64, expires time.Duration) (string, error) {
 	if err := c.requireCredential(); err != nil {
 		return "", err
 	}
@@ -354,9 +375,10 @@ func (c *Client) PresignPut(ctx context.Context, key, contentType string, expire
 	// the middleware below is what puts the header on the request BEFORE the
 	// signer runs, which is what lands it in SignedHeaders.
 	req, err := c.presigner.PresignPutObject(ctx, &s3.PutObjectInput{
-		Bucket:      aws.String(c.bucket),
-		Key:         aws.String(fullKey),
-		ContentType: aws.String(contentType),
+		Bucket:        aws.String(c.bucket),
+		Key:           aws.String(fullKey),
+		ContentType:   aws.String(contentType),
+		ContentLength: size,
 	}, s3.WithPresignExpires(expires), func(o *s3.PresignOptions) {
 		o.ClientOptions = append(o.ClientOptions, s3.WithAPIOptions(signContentType(contentType)))
 	})

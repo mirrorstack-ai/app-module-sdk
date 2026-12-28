@@ -77,6 +77,15 @@ func (m *Module) Start() error {
 		return err
 	}
 
+	port := os.Getenv("PORT")
+	if port == "" {
+		port = "8080"
+	}
+	addr := localListenAddr(port)
+	if !auth.SecretConfigured() {
+		m.logger.Printf("no platform secret: local development mode, requests need no sign-in; this computer only unless %s=1", localListenAllEnv)
+	}
+
 	if m.devMode {
 		if err := m.applyDevMigrations(context.Background()); err != nil {
 			return err
@@ -92,11 +101,6 @@ func (m *Module) Start() error {
 	// creates it per app schema in provisionDevAppSchema, which is what serves
 	// the tunnel's schema-less install body.
 
-	port := os.Getenv("PORT")
-	if port == "" {
-		port = "8080"
-	}
-	addr := ":" + port
 	m.logger.Printf("%s module (%s) listening on %s", m.config.Name, m.config.ID, addr)
 	if err := http.ListenAndServe(addr, m.router); err != nil && !errors.Is(err, http.ErrServerClosed) {
 		return err
@@ -173,6 +177,21 @@ func requireInternalSecret() error {
 		return errors.New("mirrorstack: no platform secret set (MS_PLATFORM_TOKEN / MS_INTERNAL_SECRET) — required for platform routes in Lambda mode")
 	}
 	return nil
+}
+
+// localListenAllEnv opens a local module to every network interface and drops
+// localDevCORS's Host check. It is for a container whose port is published.
+const localListenAllEnv = "MS_LOCAL_LISTEN_ALL"
+
+// localListenAddr is the address of a server outside Lambda. With a platform
+// secret it is every interface. Without one the module is for local development,
+// so it listens on loopback unless MS_LOCAL_LISTEN_ALL=1 (a container with a
+// published port).
+func localListenAddr(port string) string {
+	if auth.SecretConfigured() || os.Getenv(localListenAllEnv) == "1" {
+		return ":" + port
+	}
+	return "127.0.0.1:" + port
 }
 
 // Close cleans up resources.
